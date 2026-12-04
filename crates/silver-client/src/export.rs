@@ -7,7 +7,6 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
-use chrono::{Local, TimeZone};
 use serde::Serialize;
 use silver_protocol::UserId;
 
@@ -188,10 +187,14 @@ fn text_lines(
 
 /// Local date and time to the minute.
 fn stamp(timestamp_ms: u64) -> String {
-    Local
-        .timestamp_millis_opt(timestamp_ms as i64)
-        .single()
-        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+    i64::try_from(timestamp_ms)
+        .ok()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+        .map(|t| {
+            t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_else(|| timestamp_ms.to_string())
 }
 

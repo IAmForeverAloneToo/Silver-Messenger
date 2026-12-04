@@ -21,7 +21,7 @@ zeroize = { workspace = true }
 tokio = { workspace = true }
 ratatui = { workspace = true }
 unicode-width = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 rpassword = { workspace = true }
