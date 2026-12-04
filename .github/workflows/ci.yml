@@ -97,8 +97,15 @@ jobs:
       # before use. The P-256 that does run, silver-key's PIN protocol,
       # is on p256 0.14 and crypto-bigint 0.7. deny.toml skips it for cargo deny with the same
       # reason; drop both once those crates move to crypto-bigint 0.7.
+      # And one whose faulty code is never compiled: curve25519-dalek
+      # 4.1.3 (RUSTSEC-2026-0620), an AVX-512 backend that the 4.x line
+      # builds only with a nightly compiler, never with the stable one
+      # rust-toolchain.toml pins. It comes only through OpenMLS's dalek 2
+      # crates; our own code is on 5.1.0, which fixes it. deny.toml skips
+      # it with the same reason; drop both once OpenMLS moves to dalek 3.
       NOT_RUN: >-
         --ignore RUSTSEC-2026-0387
+        --ignore RUSTSEC-2026-0620
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3

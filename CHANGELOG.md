@@ -46,6 +46,19 @@ The releases, newest first; each version links to its entry.
 | [0.2.0](#020---2026-09-04) | 2026-09-04 | Phase 2: the trust model completed |
 | [0.1.0](#010---2026-09-04) | 2026-09-04 | First tagged release |
 
+## Unreleased
+
+### Changed
+
+- curve25519-dalek 5.1.0, which fixes wrong results in its AVX-512
+  backend (RUSTSEC-2026-0620). Release builds never used that backend,
+  so no binary was affected; the 4.x copy OpenMLS still brings in can
+  only build it with a nightly compiler, and is listed as not run.
+- url 2.5.9 (RUSTSEC-2026-0592, a crash in a function this project does
+  not call) and pin-project-lite 0.2.19, in place of a yanked version.
+- Dates and times are formatted with jiff instead of chrono, which is
+  no longer maintained; what is shown and exported is unchanged.
+
 ## 0.25.0 - 2026-11-13
 
 A security review of the client, the protocol and the security-key code,
