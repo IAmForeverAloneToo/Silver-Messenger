@@ -779,7 +779,7 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
     // because nobody turned this on to wait for it.
     let mut newer_release = if config.update_check {
         let options = release_options(cli_proxy, cli_ca_cert, &data_dir, &mut secrets)?;
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let today = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             update::daily_check(&store, &options, &today),
