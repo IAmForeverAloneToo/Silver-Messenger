@@ -109,7 +109,10 @@ ratatui = "0.30"
 unicode-width = "0.2"
 unicode-normalization = "0.1"
 qrcode = { version = "0.14", default-features = false }
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Local dates and times for what is shown and exported. The time zone
+# database comes from the system, and is bundled on Windows, which has
+# none in the form jiff reads.
+jiff = "1"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 open = "5"
 # The session bus on Linux: the key store's Secret Service client

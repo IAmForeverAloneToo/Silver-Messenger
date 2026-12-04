@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use chrono::{Local, NaiveDate, TimeZone};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -711,8 +712,11 @@ fn lines_rows(
     cache: &mut RowCache,
 ) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
-    let mut last_day: Option<NaiveDate> = None;
-    let today = Local::now().date_naive();
+    let zone = TimeZone::system();
+    let mut last_day: Option<Date> = None;
+    let today = jiff::Timestamp::now()
+        .to_zoned_datetime(zone.clone())
+        .date();
     // The message a reply answers, found by id once per frame rather than
     // by a search through the conversation per reply. The first line with
     // an id is the one meant, as a search from the top would find.
@@ -731,10 +735,7 @@ fn lines_rows(
     let mut kept: HashMap<String, (u64, Vec<Line<'static>>)> = HashMap::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
         // A separator whenever the calendar day changes.
-        let day = Local
-            .timestamp_millis_opt(line.timestamp_ms as i64)
-            .single()
-            .map(|t| t.date_naive());
+        let day = local(line.timestamp_ms, &zone).map(|t| t.date());
         if day != last_day {
             if let Some(day) = day {
                 rows.push((
@@ -1098,29 +1099,35 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 
 // --- text helpers ----------------------------------------------------------
 
+/// `timestamp_ms` in `zone`, or nothing for a time no calendar holds.
+fn local(timestamp_ms: u64, zone: &TimeZone) -> Option<jiff::ZonedDateTime> {
+    let ms = i64::try_from(timestamp_ms).ok()?;
+    Some(
+        jiff::Timestamp::from_millisecond(ms)
+            .ok()?
+            .to_zoned_datetime(zone.clone()),
+    )
+}
+
 pub fn clock(timestamp_ms: u64) -> String {
-    Local
-        .timestamp_millis_opt(timestamp_ms as i64)
-        .single()
-        .map(|t| t.format("%H:%M").to_string())
+    local(timestamp_ms, &TimeZone::system())
+        .map(|t| t.strftime("%H:%M").to_string())
         .unwrap_or_else(|| "--:--".into())
 }
 
 /// Date and time, for lines shown outside their conversation.
 pub fn stamp(timestamp_ms: u64) -> String {
-    Local
-        .timestamp_millis_opt(timestamp_ms as i64)
-        .single()
-        .map(|t| t.format("%-d %b %H:%M").to_string())
+    local(timestamp_ms, &TimeZone::system())
+        .map(|t| t.strftime("%-d %b %H:%M").to_string())
         .unwrap_or_else(|| "--:--".into())
 }
 
 /// The date rule's text: today and yesterday by name, the rest in full.
-fn day_label(day: NaiveDate, today: NaiveDate) -> String {
-    let full = day.format("%A %-d %B %Y");
+fn day_label(day: Date, today: Date) -> String {
+    let full = day.strftime("%A %-d %B %Y");
     if day == today {
         format!(" Today, {full} ")
-    } else if today.pred_opt() == Some(day) {
+    } else if today.yesterday().ok() == Some(day) {
         format!(" Yesterday, {full} ")
     } else {
         format!(" {full} ")
@@ -1704,14 +1711,14 @@ mod tests {
 
     #[test]
     fn date_rules_name_today_and_yesterday() {
-        let today = NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
+        let today = jiff::civil::date(2026, 9, 4);
         assert_eq!(day_label(today, today), " Today, Friday 4 September 2026 ");
-        let yesterday = NaiveDate::from_ymd_opt(2026, 9, 3).unwrap();
+        let yesterday = jiff::civil::date(2026, 9, 3);
         assert_eq!(
             day_label(yesterday, today),
             " Yesterday, Thursday 3 September 2026 "
         );
-        let earlier = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let earlier = jiff::civil::date(2026, 1, 1);
         assert_eq!(day_label(earlier, today), " Thursday 1 January 2026 ");
     }
 
