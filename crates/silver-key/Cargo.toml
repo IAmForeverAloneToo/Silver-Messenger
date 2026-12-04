@@ -35,7 +35,7 @@ libc = { workspace = true }
 # Windows' own WebAuthn API, HID, the pipe and the elevated start; the
 # generation of windows-sys already in the tree, with more of its modules.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
