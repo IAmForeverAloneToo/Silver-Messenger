@@ -38,7 +38,7 @@ tempfile = "3"
 silver-key = { workspace = true, features = ["soft"] }
 
 [target.'cfg(unix)'.dependencies]
-rlimit = "0.11"
+rlimit = "0.12"
 
 # Desktop notifications (docs/design/notifications.md): the session bus on
 # Linux, through the zbus the key store already links; a WinRT toast on
