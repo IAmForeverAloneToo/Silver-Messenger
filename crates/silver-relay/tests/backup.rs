@@ -1,10 +1,8 @@
 //! Backups as an operator takes them: through the running relay's socket,
 //! and restored into another data directory.
 
-use std::sync::Arc;
-
 use silver_protocol::{Content, Identity, PrekeySecret, Prekeys, seal};
-use silver_relay::{BanTarget, Limits, Policy, RelayState, Store, backup};
+use silver_relay::{Limits, Store, backup};
 
 /// A data directory with one identity, its prekeys and a queued message.
 fn populate(dir: &std::path::Path) -> Identity {
@@ -26,7 +24,9 @@ fn populate(dir: &std::path::Path) -> Identity {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_live_backup_restores_into_a_fresh_relay() {
-    use silver_relay::admin;
+    use std::sync::Arc;
+
+    use silver_relay::{BanTarget, Policy, RelayState, admin};
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
     let bob = populate(&source);

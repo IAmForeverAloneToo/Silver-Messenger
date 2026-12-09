@@ -250,14 +250,18 @@ fn the_store_survives_a_kill() {
 // --- the update swap under a kill ----------------------------------------
 
 /// Set in the child: the directory holding the binary being swapped.
+#[cfg(unix)]
 const SWAP_DIR: &str = "SILVER_KILL_TEST_SWAP_DIR";
 /// What the two stand-in binaries hold. Different lengths on purpose, so a
 /// half-written file is neither.
+#[cfg(unix)]
 const OLD: &[u8] = b"#!/bin/sh\necho 'silver 1.0.0'\n";
+#[cfg(unix)]
 const NEW: &[u8] = b"#!/bin/sh\necho 'silver 2.0.0 with rather more in it'\n";
 
 /// The child: swaps the binary back and forth as fast as it can, printing
 /// after each completed swap. It never returns.
+#[cfg(unix)]
 fn swap_until_killed(dir: &str) -> ! {
     let dir = std::path::Path::new(dir);
     let exe = dir.join("silver");

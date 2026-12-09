@@ -131,6 +131,7 @@ fn leaving(mode: Mode, out: &mut impl Write) {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
     fn written(mode: Mode) -> String {
         let mut out = Vec::new();
         leaving(mode, &mut out);
