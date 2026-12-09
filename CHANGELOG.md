@@ -58,6 +58,8 @@ The releases, newest first; each version links to its entry.
   not call) and pin-project-lite 0.2.19, in place of a yanked version.
 - Dates and times are formatted with jiff instead of chrono, which is
   no longer maintained; what is shown and exported is unchanged.
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659) and serde 1.0.230, in place of a yanked version.
 
 ## 0.25.0 - 2026-11-13
 
