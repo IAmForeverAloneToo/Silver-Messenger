@@ -175,7 +175,7 @@ enum Record {
         account: Vec<u8>,
         device: Vec<u8>,
     },
-    /// Format 3: private mailbox addresses (after 0.25.0).
+    /// Format 3: private mailbox addresses (1.0.0).
     Address {
         addr: Vec<u8>,
         json: Vec<u8>,

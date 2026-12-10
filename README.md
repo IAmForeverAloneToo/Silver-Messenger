@@ -548,8 +548,7 @@ against, and what it does not, is in
   itself against.
 
 What it does **not** do: a client for a phone, or a window to click in;
-the client is a terminal program on purpose, and neither comes before
-1.0. The ordered plan is in [ROADMAP.md](ROADMAP.md).
+the client is a terminal program on purpose, and neither exists yet. The ordered plan is in [ROADMAP.md](ROADMAP.md).
 
 ## Development
 

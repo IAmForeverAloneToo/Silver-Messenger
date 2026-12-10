@@ -129,7 +129,7 @@ its own that the first one vouched for.
 
 ## Is there a phone app, or a window I can click in?
 
-Not before 1.0. The client is a terminal program on purpose: it runs
+Not yet. The client is a terminal program on purpose: it runs
 over SSH, on a server, in a screen reader, on a fifteen-year-old laptop,
 and it is small enough to be checked. It supports the mouse, colours,
 notifications and a reader mode for screen readers (`silver --reader`).

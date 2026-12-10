@@ -12,11 +12,10 @@ Numbers never move: the code, the tests and the audit reports cite them.
 
 ## Where it stands
 
-67 items in 11 phases, 62 shipped. What is open, and what each waits on:
+67 items in 11 phases, 63 shipped. What is open, and what each waits on:
 
 | # | Item | Waits on |
 | --- | --- | --- |
-| 56 | [Stable](#56-stable) | one box: the first 1.0 release |
 | 63 | [The second review's remainder](#63-the-second-reviews-remainder) | one box: a real Mac to watch the hardened runtime refuse an attach |
 | 51 | [Accessibility in the terminal](#51-accessibility-in-the-terminal) | one box: the screen-reader run on each platform |
 | 53 | [Distribution](#53-distribution) | one box: the signing certificate and the Apple membership in the release secrets |
@@ -801,7 +800,7 @@ with the questions that come in.
 | # | Item | Size | Status |
 | --- | --- | --- | --- |
 | 55 | [Independent review](#55-independent-review) | L | Shipped in 0.11.0 |
-| 56 | [Stable](#56-stable) | S | Open, 1 box left |
+| 56 | [Stable](#56-stable) | S | Shipped in 1.0.0 |
 | 57 | [What the review left for a format change](#57-what-the-review-left-for-a-format-change) | L | Shipped in 0.17.0 |
 | 58 | [Updating in place](#58-updating-in-place) | M | Shipped in 0.12.0 |
 | 59 | [Desktop notifications that reach the desktop](#59-desktop-notifications-that-reach-the-desktop) | M | Shipped in 0.13.0 |
@@ -834,7 +833,7 @@ with what each turned out to be and what was done about it in
 
 ### 56. Stable
 
-Open (S): 2 of 3 boxes done; the last item before 1.0.
+Shipped in 1.0.0 (S).
 
 Protocol v4 frozen and documented as such, a support policy for what a
 stable release promises and for how long, and the first 1.0 release.
@@ -847,7 +846,7 @@ stable release promises and for how long, and the first 1.0 release.
 - [x] The support policy: [SECURITY.md](SECURITY.md#supported-versions).
   The latest release gets security fixes, and the last 1.x for six
   months after 2.0; data on disk moves forward across 1.x.
-- [ ] The first 1.0 release.
+- [x] The first 1.0 release: 1.0.0.
 - The two length prefixes left for "the next domain bump at 1.0", in
   the ratchet header's associated data and the signed capability list,
   are **not taken**: the fixed lengths and the `[a-z0-9_]` rule already

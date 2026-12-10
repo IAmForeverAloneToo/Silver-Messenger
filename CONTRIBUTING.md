@@ -145,7 +145,7 @@ tracker.
 * Comments and documents are prose, in sentences, in British spelling;
   they say why, since the code says what.
 * The client is a terminal program on purpose (no GUI or mobile client
-  before 1.0), one relay is one network (no federation), and groups run
+  yet), one relay is one network (no federation), and groups run
   on MLS; a change that assumes otherwise needs the roadmap changed
   first.
 

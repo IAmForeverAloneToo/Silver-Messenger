@@ -2843,7 +2843,7 @@ dependencies = [
 
 [[package]]
 name = "silver-client"
-version = "0.25.0"
+version = "1.0.0"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "silver-key"
-version = "0.25.0"
+version = "1.0.0"
 dependencies = [
  "aes 0.9.4",
  "cbc",
@@ -2919,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "silver-protocol"
-version = "0.25.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "bs58",

@@ -14,6 +14,7 @@ The releases, newest first; each version links to its entry.
 
 | Version | Date | What it was |
 | --- | --- | --- |
+| [1.0.0](#100---2026-12-10) | 2026-12-10 | The first stable release: protocol v4 frozen, a support policy, and private mailbox addresses |
 | [0.25.0](#0250---2026-11-13) | 2026-11-13 | A security review of the client, groups and the security key, with every finding the code could fix fixed |
 | [0.24.1](#0241---2026-11-11) | 2026-11-11 | The security key off a timing advisory, a proxy password kept off the screen |
 | [0.24.0](#0240---2026-11-11) | 2026-11-11 | The relay hardened: everything a security review of it found that code can fix |
@@ -48,7 +49,14 @@ The releases, newest first; each version links to its entry.
 | [0.2.0](#020---2026-09-04) | 2026-09-04 | Phase 2: the trust model completed |
 | [0.1.0](#010---2026-09-04) | 2026-09-04 | First tagged release |
 
-## Unreleased
+## 1.0.0 - 2026-12-10
+
+The first stable release. Protocol v4 is frozen: what a 1.x release may
+still add, and only once the other side has said it understands it, is
+in `docs/PROTOCOL.md` section 15, and `SECURITY.md` says how long a
+release gets security fixes. Contacts now hand each other private
+mailbox addresses, so the relay no longer files their mail under who it
+is for.
 
 **Upgrading.** The relay keeps mailbox addresses in a table of its own,
 made at its first start; the schema stays at 3. Its backups move to
@@ -72,8 +80,8 @@ are still delivered to until they go unused for 30 days.
   their mail is refused there. New relay feature and body capability
   `addresses`, relay settings `--address-creations-per-hour`,
   `--max-addresses`, `--max-address-messages` and `--max-address-mib`,
-  and metrics for them. Additive under section 15.1: older clients and
-  relays go on as before, and Tor stays optional.
+  and metrics for them. Additive under protocol section 15.1: older
+  clients and relays go on as before, and Tor stays optional.
 
 - Protocol v4 is frozen for 1.x (roadmap item 56): `docs/PROTOCOL.md`
   section 15 says what a 1.x release may still add, each addition used

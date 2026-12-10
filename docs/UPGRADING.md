@@ -117,6 +117,7 @@ clients.
 
 | Version | What the relay's upgrade changes |
 | --- | --- |
+| [1.0.0](#100) | Private mailbox addresses: a table of their own, the backup format moves to 3; the schema stays at 3 |
 | [0.25.0](#0250) | axum-server 0.9.2 only; the schema stays at 3 and the backup format at 2 |
 | [0.24.1](#0241) | Dependency updates only (axum-server 0.9, redb 4.5); the schema stays at 3 and the backup format at 2 |
 | [0.24.0](#0240) | `X-Forwarded-For` is believed only from `--trusted-proxy`; the schema stays at 3 and the backup format at 2 |
@@ -134,6 +135,29 @@ clients.
 | [0.9.0](#090) | The schema moves to 3 and the backup format to 2; rolling back to 0.8.0 needs a restore |
 | [0.8.0](#080) | The schema moves to 2, the key transparency log; rolling back to 0.7.0 needs a restore |
 | [0.7.0](#070) | TLS in the relay, the admin socket, the schema version (1), metrics and JSON logs, arm64 and a container image |
+
+### 1.0.0
+
+* **Relay: recommended.** Private mailbox addresses
+  ([PROTOCOL.md](PROTOCOL.md) sections 4.8 and 7.6). The relay makes a
+  table for them at its first start; the schema stays at 3. New settings
+  `--address-creations-per-hour`, `--max-addresses`,
+  `--max-address-messages` and `--max-address-mib`, with defaults that
+  need no change ([OPERATING.md](OPERATING.md)), and metrics for them.
+  Mail queued at addresses counts toward the disk the relay needs.
+* **Backups** move to format 3, which carries the addresses. This
+  version still restores formats 1 and 2; an older relay refuses a
+  format 3 backup.
+* **What a client may see.** Clients from this version trade addresses
+  with their contacts and seal to them; older clients and relays go on
+  sending to device ids. `--address-creations-per-hour 0` stops new
+  addresses; existing ones are delivered to until they go unused for
+  30 days.
+* **Rolling back** to 0.25.0 needs no restore, but the addresses and the
+  mail queued at them are left where 0.25.0 cannot reach them. Clients
+  fall back to sending to device ids as each address turns out to be
+  gone, so new mail still arrives; what was queued at an address before
+  the rollback is not delivered.
 
 ### 0.25.0
 
