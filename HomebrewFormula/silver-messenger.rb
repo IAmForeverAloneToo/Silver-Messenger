@@ -15,38 +15,38 @@ class SilverMessenger < Formula
   # download and the relay is a resource beside it.
   on_macos do
     on_arm do
-      url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v0.25.0/silver-v0.25.0-aarch64-apple-darwin"
-      sha256 "eb942e049375cb13560310b274018d6ecc593b6e9c7ae5e377a3df0b47d5640c"
+      url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v1.0.0/silver-v1.0.0-aarch64-apple-darwin"
+      sha256 "efaffdeb1b24035a576a1088426c4479fe8b0d6f10b6acd0e8246901019838ec"
       resource "relay" do
-        url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v0.25.0/silver-relay-v0.25.0-aarch64-apple-darwin"
-        sha256 "844613ff5fdd0d54c227042f73e67ca6730696aecef8b2023b3d85c575470a07"
+        url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v1.0.0/silver-relay-v1.0.0-aarch64-apple-darwin"
+        sha256 "0c801148b497e3f30ba5be1355a1033cb707e6512c5a98a1880fd6267c135d76"
       end
     end
     on_intel do
-      url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v0.25.0/silver-v0.25.0-x86_64-apple-darwin"
-      sha256 "d7887bd52b18c377f0be21d0219ba92f20df9758592fad6bfbf6b453b31102df"
+      url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v1.0.0/silver-v1.0.0-x86_64-apple-darwin"
+      sha256 "d6f65c6d3eccfd7a1e36464b1075eeb58fdb5d23bf0a1b371fee8e762471e3be"
       resource "relay" do
-        url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v0.25.0/silver-relay-v0.25.0-x86_64-apple-darwin"
-        sha256 "a28bd9a7f7f2cbb8ac286d91c6c50f675e5af27175ad2467239f34dc36b0cbfa"
+        url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v1.0.0/silver-relay-v1.0.0-x86_64-apple-darwin"
+        sha256 "82ca04219fc422b74225c74b2da1fd54c013c88b5bea2228807f07e5f49f4333"
       end
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v0.25.0/silver-v0.25.0-aarch64-unknown-linux-musl"
-      sha256 "2531dbefbd6a41d7c8629a0f7d3ff81fadd07a4529bb61a243f8616ce7add58d"
+      url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v1.0.0/silver-v1.0.0-aarch64-unknown-linux-musl"
+      sha256 "1148da6a11864af06cf64cfae662094d5d3bbbcba9853843a9e5ca3902dbb7da"
       resource "relay" do
-        url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v0.25.0/silver-relay-v0.25.0-aarch64-unknown-linux-musl"
-        sha256 "4ca81f1243906c057e8c5bc96ddefb0ce693a0266cb1d4cc9c8f3043933a5b0d"
+        url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v1.0.0/silver-relay-v1.0.0-aarch64-unknown-linux-musl"
+        sha256 "539365c88a10bd94e31ffe317e95038495d2600d21a6132f4009caf986c6122a"
       end
     end
     on_intel do
-      url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v0.25.0/silver-v0.25.0-x86_64-unknown-linux-musl"
-      sha256 "7532d3e3faa677ac854e482cf6e77ef90066be46156cb1a1d0816c349c338842"
+      url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v1.0.0/silver-v1.0.0-x86_64-unknown-linux-musl"
+      sha256 "bd80bfa1e71026f8a16ca131c07a07f3cf693188d7ffab20b18ae504259c5954"
       resource "relay" do
-        url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v0.25.0/silver-relay-v0.25.0-x86_64-unknown-linux-musl"
-        sha256 "b6f4b4a4d482a86e7a3929d5bcfdef086bd8b66867712de635f2327abf4f644e"
+        url "https://github.com/IAmForeverAloneToo/Silver-Messenger/releases/download/v1.0.0/silver-relay-v1.0.0-x86_64-unknown-linux-musl"
+        sha256 "cb1b5f50bae8eafdccb099b2541bc7e4b38096c75c2b3d08eb8c648320aedfb3"
       end
     end
   end
