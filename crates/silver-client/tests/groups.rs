@@ -37,6 +37,12 @@ struct Member {
 
 impl Member {
     async fn join_relay(url: &str) -> Self {
+        Self::join_relay_with(url, false).await
+    }
+
+    /// [`Member::join_relay`], using the group mailbox if `mailbox` says
+    /// so and the relay keeps them.
+    async fn join_relay_with(url: &str, mailbox: bool) -> Self {
         let identity = Arc::new(Identity::generate());
         let options = ConnectOptions {
             groups: true,
@@ -46,6 +52,7 @@ impl Member {
             Client::spawn(url.to_owned(), identity.clone(), options).unwrap();
         let mut groups = Groups::ephemeral(identity.clone());
         wait_for(&mut events, |e| matches!(e, ClientEvent::Connected { .. })).await;
+        groups.set_mailbox(mailbox && client.relay_keeps_group_mailboxes());
         let (packages, last_resort) = groups.deposit(now_ms()).unwrap();
         let status = client
             .deposit_key_packages(packages, last_resort)
@@ -320,4 +327,150 @@ async fn an_invite_link_is_answered_by_the_admin_it_names() {
         alice.next_group_events().await.as_slice(),
         [GroupEvent::Message { .. }]
     ));
+}
+
+impl Member {
+    /// Read every group mailbox this member is in, at the epoch it is at.
+    async fn watch(&mut self) {
+        for watch in self.groups.mailbox_watches() {
+            self.client.group_watch(watch).await.unwrap();
+        }
+    }
+
+    /// Wait for the next items from a group mailbox, run them through the
+    /// engine, and return the events.
+    async fn next_items(&mut self) -> Vec<GroupEvent> {
+        // The answer to a fetch comes even when there is nothing yet.
+        let event = wait_for(
+            &mut self.events,
+            |e| matches!(e, ClientEvent::GroupItems { items, .. } if !items.is_empty()),
+        )
+        .await;
+        let ClientEvent::GroupItems { group, items, .. } = event else {
+            unreachable!()
+        };
+        let mut events = Vec::new();
+        for item in &items {
+            if let Some(body) = self.groups.open_item(&group, item).unwrap() {
+                let mls = body.mls.clone().expect("inline in this test");
+                events.extend(self.groups.receive_item(&body, &mls, now_ms()).unwrap());
+            }
+            self.groups.note_mailbox_read(&group, item.seq).unwrap();
+        }
+        events
+    }
+}
+
+#[tokio::test]
+async fn a_group_talks_through_its_mailbox() {
+    let (url, state) = start_relay().await;
+    let mut members = Vec::new();
+    for _ in 0..3 {
+        let member = Member::join_relay_with(&url, true).await;
+        assert!(member.groups.uses_mailbox());
+        members.push(member);
+    }
+    let [mut alice, mut bob, mut carol] = <[Member; 3]>::try_from(members).ok().unwrap();
+
+    let created = alice.groups.create("mailbox test", now_ms()).unwrap();
+    assert!(created.mailbox.is_some());
+    let group = created.group;
+    assert_eq!(
+        alice.client.group_create(created).await.unwrap(),
+        SequencerAnswer::Stands(0)
+    );
+    let mut packages = Vec::new();
+    for who in [&bob, &carol] {
+        let (package, _) = alice
+            .client
+            .key_package_for(who.id())
+            .await
+            .unwrap()
+            .unwrap();
+        packages.push(
+            alice
+                .groups
+                .verify_key_package(&who.id(), &package.data, now_ms())
+                .unwrap(),
+        );
+    }
+    let staged = alice.groups.stage_add(&group, &packages).unwrap();
+    assert!(alice.groups.take_staged_item(&group).is_none());
+    alice.client.group_commit(staged).await.unwrap();
+    let out = alice.groups.commit_staged(&group, now_ms()).unwrap();
+    alice.send(out).await;
+    bob.accept_invitation().await;
+    carol.accept_invitation().await;
+    for member in [&mut alice, &mut bob, &mut carol] {
+        member.watch().await;
+    }
+
+    // Bob writes once, to the mailbox, and both others read it there.
+    let out = bob
+        .groups
+        .send(&group, text("one copy"), None, now_ms())
+        .unwrap();
+    assert!(out.envelopes.is_empty());
+    let answer = bob.client.group_post(out.post.unwrap()).await.unwrap();
+    assert!(matches!(answer, silver_client::PostAnswer::Posted(_)));
+    for member in [&mut alice, &mut carol] {
+        let events = member.next_items().await;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [GroupEvent::Message { from, content, .. }]
+                    if *from == bob.id() && *content == text("one copy")
+            ),
+            "{events:?}"
+        );
+    }
+    assert!(bob.next_items().await.is_empty(), "his own, passed over");
+
+    // Alice renames the group: the commit is filed as the sequencer moves.
+    let staged = alice.groups.stage_rename(&group, "renamed").unwrap();
+    let (item, _) = alice.groups.take_staged_item(&group).unwrap();
+    let (answer, seq) = alice
+        .client
+        .group_commit_with(staged, Some(item))
+        .await
+        .unwrap();
+    assert_eq!(answer, SequencerAnswer::Stands(2));
+    assert!(seq.is_some());
+    let out = alice
+        .groups
+        .commit_staged_with(&group, now_ms(), true)
+        .unwrap();
+    assert!(out.envelopes.is_empty());
+    for member in [&mut bob, &mut carol] {
+        let events = member.next_items().await;
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                GroupEvent::Changed {
+                    change: Change::Renamed(name),
+                    ..
+                } if name == "renamed"
+            )),
+            "{events:?}"
+        );
+        member.watch().await;
+    }
+    assert!(alice.next_items().await.is_empty());
+    alice.watch().await;
+
+    // Carol writes at the new epoch.
+    let out = carol
+        .groups
+        .send(&group, text("after the rename"), None, now_ms())
+        .unwrap();
+    carol.client.group_post(out.post.unwrap()).await.unwrap();
+    for member in [&mut alice, &mut bob] {
+        let events = member.next_items().await;
+        assert!(
+            matches!(events.as_slice(), [GroupEvent::Message { from, .. }] if *from == carol.id()),
+            "{events:?}"
+        );
+    }
+    let stats = state.store().stats().unwrap();
+    assert_eq!((stats.group_mailboxes, stats.group_items), (1, 3));
 }

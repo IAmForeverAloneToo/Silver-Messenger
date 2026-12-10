@@ -759,8 +759,10 @@ first.
 | `log_since` | `index` | The transparency log entries after `index` (section 11), a page at a time; the client asks again from the last index it got until it reaches the head. Rate limited with `lookup`. |
 | `key_packages` | `packages`, `last_resort`? | Replace the client's MLS key packages on deposit (section 13.4). Authenticated connections only, after `publish`. |
 | `key_package` | `user_id` | Ask for one of `user_id`'s key packages (13.4). Only from a connection that deposited its own; rate limited with `lookup`. |
-| `group_create` | `group`, `epoch`, `next` | Create the epoch sequencer entry of a group (13.5). On any connection. |
-| `group_commit` | `group`, `epoch`, `token`, `next` | Move a group's sequencer entry on by one epoch (13.5). On any connection. |
+| `group_create` | `group`, `epoch`, `next`, `mailbox`? | Create the epoch sequencer entry of a group (13.5). On any connection. `mailbox` on a relay advertising `group_mailbox` (13.11). |
+| `group_commit` | `group`, `epoch`, `token`, `next`, `mailbox`?, `data`? | Move a group's sequencer entry on by one epoch (13.5). On any connection. `mailbox` and `data` on a relay advertising `group_mailbox` (13.11). |
+| `group_post` | `group`, `epoch`, `cap`, `id`, `data` | Append a sealed item to a group's mailbox (13.11). On any connection, on a relay advertising `group_mailbox`. |
+| `group_fetch` | `group`, `epoch`, `cap`, `since` | Read a group's mailbox from after position `since`, and go on being sent what arrives (13.11). On any connection, on a relay advertising `group_mailbox`. |
 | `addr_create` | `addr`, `key` | Register the mailbox address `addr`, read with the fetch key whose public half is `key` (7.6). Anonymous connections only. |
 | `subscribe` | `host`, `addrs` (a list of `{addr, sig}`) | Read these addresses on this connection (7.6); at most 256 a frame. Anonymous connections only. |
 | `addr_delete` | `host`, `addr`, `sig` | Delete an address and everything queued at it (7.6). Anonymous connections only. |
@@ -784,13 +786,17 @@ first.
 | `blob_chunk` | `blob`, `index`, `total`, `data` (b64) | One chunk in answer to `blob_get`; `total` says how many to expect. |
 | `key_package_status` | `remaining`, `consumed`? | Answers `key_packages`: how many packages are on deposit and which refs were handed out since the last deposit (13.4). |
 | `key_package_result` | `user_id`, `package` (or `null`), `last_resort`? | Answers `key_package`: one package, with `last_resort: true` when it is the one handed out again and again (13.4). |
-| `group_state` | `group`, `epoch` | Answers `group_create` or `group_commit`: the entry stands at `epoch` (13.5). |
+| `group_state` | `group`, `epoch`, `seq`? | Answers `group_create` or `group_commit`: the entry stands at `epoch` (13.5). `seq` is where a `group_commit`'s `data` went in the group mailbox, when it carried one and it was appended (13.11). |
 | `group_rejected` | `group`, `code`, `epoch`? | The sequencer refused: `stale` (with the epoch it stands at), `not_found`, `exists` (with the epoch), `forbidden`, `rate_limited` (13.5). |
+| `group_posted` | `group`, `id`, `seq` | Answers the `group_post` named `id`: the item is in the mailbox at position `seq` (13.11). |
+| `group_post_rejected` | `group`, `id`, `code`, `epoch`?, `message` | Answers the `group_post` named `id`: refused, `not_found`, `forbidden`, `stale` (with the epoch the entry stands at), `too_large`, `storage_full` or `rate_limited` (13.11). |
+| `group_items` | `group`, `epoch`, `items`, `stands` | Answers `group_fetch` (possibly with no items), and then carries what arrives: `items` is a list of `{seq, epoch, data}` in mailbox order, `stands` the epoch the sequencer entry stands at (13.11). |
+| `group_fetch_rejected` | `group`, `epoch`, `code`, `message` | Answers a `group_fetch` that was refused: `not_found`, `forbidden` or `rate_limited` (13.11). |
 | `addr_ok` | `addr` | Answers `addr_create` or `addr_delete`: done (7.6). |
 | `addr_rejected` | `addr`, `code`, `message` | Answers an `addr_create`, an `addr_delete` or one entry of a `subscribe` that was refused: `exists`, `not_found`, `bad_signature`, `rate_limited`, `storage_full`, `forbidden` (7.6). |
 | `subscribed` | `count` | Answers `subscribe`, after an `addr_rejected` for each entry refused: how many of its addresses the connection now reads (7.6). |
 | `pong` | | |
-| `error` | `code`, `message` | Answers a frame other than `send`, `blob_put`, `blob_get`, `group_create`, `group_commit`, `addr_create` and `addr_delete`, or reports a broken connection state. |
+| `error` | `code`, `message` | Answers a frame other than `send`, `blob_put`, `blob_get`, `group_create`, `group_commit`, `group_post`, `group_fetch`, `addr_create` and `addr_delete`, or reports a broken connection state; a `group_post` whose `id` is not 1 to 64 printable ASCII characters is answered `error` `malformed`, since its own answer would echo the id. |
 
 Error codes: `unauthenticated`, `bad_signature`, `malformed`, `too_large`,
 `forbidden`, `mailbox_full`, `rate_limited`, `invite_required`,
@@ -859,12 +865,14 @@ the owner tops the deposit up on its next connection.
 On a relay advertising `anonymous_send`, a connection may answer the
 `challenge` with a `send`, `blob_put`, `blob_get`, `group_create` or
 `group_commit` frame instead of `auth`, or, on a relay advertising
-`addresses`, an `addr_create`, `subscribe` or `addr_delete` (7.6). The
-connection then accepts only those and `ping`, and `ack` for what it
-was delivered at an address, answered as on an authenticated connection,
-under its own rate limits (30 `send` and 600 chunks per minute by
-default; the two group frames and `addr_delete` count as `send`). It
-never learns who the sender is.
+`addresses`, an `addr_create`, `subscribe` or `addr_delete` (7.6), or,
+on one advertising `group_mailbox`, a `group_post` or `group_fetch`
+(13.11). The connection then accepts only those and `ping`, and `ack`
+for what it was delivered at an address, answered as on an
+authenticated connection, under its own rate limits (30 `send` and 600
+chunks per minute by default; `group_create`, `group_commit`,
+`group_post` and `addr_delete` count as `send`). It never learns who
+the sender is.
 A client uses one such connection for all its submissions, uploads and
 downloads, and its authenticated connection for everything else; for TLS
 the submission connection disables session resumption so the two cannot
@@ -882,6 +890,7 @@ be linked through a resumed session.
 | `transparency` | The relay keeps the hash-chained log of section 11, tells its head in `auth_ok` and `lookup_result`, and answers `log_since`. Absent on relays before 0.8.0; clients then check nothing against a log and send no `head` in their bodies. |
 | `groups` | The relay keeps MLS key packages on deposit and hands them out (`key_packages`, `key_package`) and runs the group epoch sequencer (`group_create`, `group_commit`), section 13. Absent on relays before 0.9.0; clients then show groups as unavailable on that relay. |
 | `addresses` | The relay keeps mailbox addresses (7.6): `addr_create`, `subscribe` and `addr_delete` on the anonymous connection, and envelopes to an address queued at it. Offered only with `anonymous_send`; absent on older relays and on one whose operator turned addresses off. |
+| `group_mailbox` | The relay keeps one mailbox per group (13.11): `group_post` and `group_fetch`, the `mailbox` field of `group_create` and `group_commit`, and a commit's `data` appended in the step that moves the sequencer. Offered only with `groups`; absent on older relays and on one whose operator turned group mailboxes off. |
 | `devices` | The relay keeps the device list and the device certificate in bundles, verifies a device's claim on `publish`, answers `revoke_device` and cuts a revoked device off, and attaches the linked devices' bundles and the device revocations to `lookup_result` (section 14). Absent on relays before 0.9.0, which drop the device fields of a bundle; clients then link no devices. |
 
 A relay without the field is a v1 relay: it stores bundles as v1 (dropping
@@ -953,6 +962,15 @@ its hourly registrations, so it cannot be guessed at frame speed.
   is deleted with what it holds; 2000 addresses read per connection;
   `subscribe` frames 10 at once and then one a second per connection
   (`error` `rate_limited` beyond it).
+* **Group mailboxes** (13.11): `group_post` counts as `send`; an item
+  is at most a body of the largest size section 3 allows, sealed
+  (32 808 bytes, `too_large` beyond it); 10 000 items or 64 MiB per group, the oldest dropped to
+  make room, and every item counted against the same 4 GiB over every
+  mailbox (`storage_full` beyond it); items expire with messages, after
+  30 days, and go with the group's sequencer entry; 1024 groups read
+  per connection, and `group_fetch` frames 256 at once and then four a
+  second per connection (`group_fetch_rejected` `rate_limited` beyond
+  either).
 * **Devices** (section 14): at most 8 linked devices per account; a
   device registers as an identity, against the address's 20
   registrations an hour and the cap on identities; a `revoke_device`
@@ -1499,8 +1517,8 @@ document: identities and every signature, the key derivations one by one,
 a whole handshake (v2, v3 and v4), two round trips of the ratchet with
 late and out-of-order delivery, the sealed layer (signed and deniable),
 the padded body encodings, the transparency log's hashes, file chunks,
-the group extensions, link keys, join proofs and sequencer token
-hashes of section 13 (the MLS messages themselves are RFC 9420's, with
+the group extensions, link keys, join proofs, sequencer token
+hashes and a group mailbox item of section 13 (the MLS messages themselves are RFC 9420's, with
 its own vectors), and the device certificates, lists and revocations,
 the link key, a provisioning message and a certificate as leaf bytes of
 section 14, and the mailbox address fetch keys, proofs, an envelope sealed
@@ -1634,13 +1652,22 @@ of this section is ever sent to a client that does not advertise it.
   what the client reads at that moment rather than what it read when it
   joined, and a client whose own leaf does not declare the type refreshes
   it at once.
+* **Leaf capability `0xF004`** (`silver_mailbox`, private use):
+  declared from version 1.1.0 by a client whose relay advertises `group_mailbox`
+  (7.3), and never carried as an extension. A leaf that declares it
+  reads the group mailbox (13.11), so a sender files a message there
+  once instead of sealing it to that leaf; a leaf that does not is sent
+  envelopes as before, so a group can mix the two for as long as it
+  likes. As for `0xF003`, a refresh declares what the client does at
+  that moment, and a client whose relay has started offering the
+  mailbox refreshes its leaf in every group at once.
 * **Required capabilities**: every group's context carries a
   `RequiredCapabilities` extension listing extension types `0xF000` and
   `0xF001`, and every key package and leaf declares capabilities for the
   one ciphersuite, those two extension types and, from 0.9.0, `0xF002`
   (default protocol versions, credential types and proposal types), so a
-  leaf that cannot carry them cannot be added. `0xF003` is declared but
-  not required, so a member on 0.9.0 stays a member.
+  leaf that cannot carry them cannot be added. `0xF003` and `0xF004` are
+  declared but not required, so a member on 0.9.0 stays a member.
 * **Configuration**: the pure-ciphertext wire format policy (handshake
   messages travel as `PrivateMessage`, never `PublicMessage`); the
   ratchet tree travels inside the Welcome (`ratchet_tree` extension), so
@@ -1795,8 +1822,8 @@ while it is up, so the relay does not learn which identity committed):
 
 | `type` | Fields | Notes |
 | --- | --- | --- |
-| `group_create` | `group`, `epoch`, `next` (b64, 32 bytes) | Create the entry if there is none: answered `group_state` with `epoch`. Idempotent for the same three values, and the same three values raise a retired entry; an entry with other values answers `exists` with its epoch. Counts as a `send` and against the address's registrations for the hour (7.4). |
-| `group_commit` | `group`, `epoch`, `token`, `next` (b64, 32 bytes each) | If the entry stands at `epoch` and `SHA-256(token)` is what it holds: the entry moves to `epoch + 1` holding `next`, answered `group_state` with the new epoch. Otherwise `group_rejected`: `stale` with the epoch the entry stands at when it is not `epoch`; `forbidden` when the token does not hash to what it holds; `not_found` when there is no entry. Counts as a `send`. |
+| `group_create` | `group`, `epoch`, `next` (b64, 32 bytes), `mailbox`? | Create the entry if there is none: answered `group_state` with `epoch`. Idempotent for the same three values, and the same three values raise a retired entry; an entry with other values answers `exists` with its epoch. Counts as a `send`, and against the address's registrations for the hour (7.4) when it makes an entry. `mailbox` (13.11) is kept for `epoch` when the create stands and none is held for that epoch yet. |
+| `group_commit` | `group`, `epoch`, `token`, `next` (b64, 32 bytes each), `mailbox`?, `data`? | If the entry stands at `epoch` and `SHA-256(token)` is what it holds: the entry moves to `epoch + 1` holding `next`, answered `group_state` with the new epoch. Otherwise `group_rejected`: `stale` with the epoch the entry stands at when it is not `epoch`; `forbidden` when the token does not hash to what it holds; `not_found` when there is no entry. Counts as a `send`. `mailbox` is kept for `epoch + 1`, and `data` appended to the group mailbox under `epoch`, in the same step (13.11). |
 
 Answers: `group_state { group, epoch }` and `group_rejected { group,
 code, epoch? }`, with `rate_limited` when a budget is spent and
@@ -1859,9 +1886,12 @@ connection where there is one. A commit goes to every leaf of the epoch
 it leaves; the Welcome it makes goes to every leaf it adds, alone. Each
 device finds the message in its own mailbox, under its own quota and
 expiry, and acknowledges it as any other. The relay keeps
-no membership list and no group mailbox; what fan-out shows it is a
-burst of envelopes from one connection to a set of recipients, which the
-threat model records.
+no membership list; what fan-out shows it is a burst of envelopes from
+one connection to a set of recipients, which the threat model records.
+On a relay with group mailboxes, leaves that declare `0xF004` are not
+sent envelopes: the message goes into the group's mailbox once, and
+they read it there (13.11). The rest of this section is about
+envelopes.
 
 Envelopes reach a member in its mailbox's order, which is arrival order
 at the relay, so two committers' fan-outs can cross and the commit for
@@ -1883,6 +1913,9 @@ later with the client still short of that epoch (a lost race clears in
 seconds, when the winner's commit arrives), the group is out of sync and
 the client asks to rejoin (13.8). An invitation not yet accepted never
 goes out of sync.
+The group mailbox needs none of this: it hands a member the commits
+in the order the sequencer took them, and a handshake from a later
+epoch found there is dropped, not held (13.11).
 Application messages decrypt for three epochs after the one they were
 sent in; older ones are reported as unreadable, as a ratchet that moved
 on would. Within an epoch a sender's messages may arrive up to 64
@@ -2127,6 +2160,154 @@ then costs N envelopes of about 500 bytes. The relay's per-recipient
 quota is unchanged, so a very active group of 256 fills an absent
 member's mailbox in about a thousand messages, after which that member
 rejoins on return (13.8).
+With the group mailbox (13.11) a text costs the sender one item of the
+same size, whatever N is, and each member reads it once.
+
+### 13.11 The group mailbox
+
+From version 1.1.0, on a relay advertising `group_mailbox` (7.3), a group has
+one mailbox on the relay, and a message to the group goes into it once
+instead of being sealed to every member. The relay stops reading the
+membership off a burst of envelopes, and a sender's upload stops
+growing with the group. What it does not hide is in `THREAT_MODEL.md`.
+
+**Who reads it.** A member reads the mailbox when its own client does
+(its relay offers it) and its leaf declares `0xF004` (13.1). A sender
+files a message as one item when it can, and seals it, as in 13.6, to
+each leaf that does not declare `0xF004`; a group whose leaves all
+declare it sends no envelopes at all. A Welcome always goes by
+envelope, to the leaves it adds.
+
+**Keys.** Two values from the MLS exporter of each epoch `e`, under
+labels of their own, so neither says anything of the sequencer's token
+or of the other:
+
+```text
+cap(e) = MLS-Exporter(label = "silver-messenger/v1/group-mailbox",     context = group id (32 bytes), length = 32)
+key(e) = MLS-Exporter(label = "silver-messenger/v1/group-mailbox-key", context = group id (32 bytes), length = 32)
+```
+
+The relay holds `SHA-256(cap(e))` for each epoch it was told of, and
+is shown `cap(e)` to post or read; it never sees `key(e)`. Only a member
+of epoch `e` can compute either.
+
+**Items.** An item is a group body of 13.2 (`kind` `message` or
+`handshake`, inline or parked in the blob store exactly as 13.2 says),
+encoded and padded as every body is (section 4), sealed under the key
+of the epoch it is filed under:
+
+```text
+aad  = "silver-messenger/v1/group-mailbox-item" || group id (32) || be64(e)
+item = nonce (24, random) || XChaCha20-Poly1305(key(e), nonce, aad, padded body)
+```
+
+So an item opens only in the group and at the epoch it was filed
+under, and items come in the same 160-byte steps as bodies. A reader
+refuses an item whose body names another group or is of another kind.
+
+**Capabilities on the sequencer.** A client that commits on a relay
+with group mailboxes sends `mailbox = SHA-256(cap(e + 1))` with
+`group_commit`, taken from the staged commit as `token(e + 1)` is
+(13.5); the creator sends `SHA-256(cap(0))` with `group_create`. A
+commit made by a client that sent none leaves the new epoch without a
+capability: a reader at that epoch is refused `not_found`, and fills
+it in with a `group_create` for its current epoch, `next` and
+`mailbox`, which the relay takes when the entry stands at exactly that
+epoch and `next` and holds no capability for it yet. That create is
+not charged as a registration. A reader does this once per epoch.
+
+**Commits, in order.** A commit is filed with `group_commit` itself:
+`data` is the commit as an item, sealed under `key(e)` of the epoch it
+leaves, and the relay appends it under `e` in the same step that moves
+the entry, answering with its position as `seq` in `group_state`. So
+the mailbox holds each epoch's commit after everything filed under
+that epoch before it and before anything filed under the next. A
+commit the relay did not append (it had no room, or the relay keeps
+no mailboxes) is sealed to the readers as well, by envelope, as is a
+commit made by a client without the mailbox. A commit parked in the
+blob store has its chunks uploaded before the `group_commit`, and an
+upload that fails stops the commit there.
+
+**Posting.** `group_post { group, epoch, cap, id, data }` appends an
+item under `epoch`, answered `group_posted { group, id, seq }`. `id`
+is the client's own, 1 to 64 printable ASCII characters, echoed in the
+answer. Refusals, as `group_post_rejected`:
+
+* `not_found`: no live sequencer entry, or no capability held for that
+  epoch;
+* `forbidden`: `cap` does not hash to what is held, or the relay keeps
+  no group mailboxes;
+* `stale`, with the epoch the entry stands at: `epoch` is later than
+  that, or more than three epochs before it (application messages
+  decrypt for three epochs after their own, 13.6, so nothing older is
+  any use);
+* `too_large`, `storage_full`, `rate_limited` under 7.4.
+
+On any refusal the sender seals the message to the readers by envelope
+instead, so a message is never lost to a mailbox that would not take
+it. Should the post have gone in after all, the reader sees it once
+(below).
+
+**Reading.** `group_fetch { group, epoch, cap, since }` reads the
+mailbox as a member of `epoch`, from after position `since`; `cap` is
+`cap(epoch)`, and any epoch whose capability the relay still holds
+opens it, so a member who was away reads on from where it stopped. The
+answer is `group_items { group, epoch, items, stands }`, possibly with
+no items, and after it the connection is sent, as more `group_items`,
+whatever arrives, until another `group_fetch` for the group replaces
+the reading. Each item is `{ seq, epoch, data }`, in mailbox order, at
+most 64 and 64 KiB of `data` a frame.
+`stands` is the epoch the sequencer entry stands at. A refused fetch
+is answered `group_fetch_rejected` (`not_found`, `forbidden`,
+`rate_limited`).
+
+The relay shows a reader at `epoch` the items from `epoch` and the
+three epochs before it, passes over older ones, and stops before the
+first item from a later epoch: that one cannot be opened yet, and the
+commit that leads to it comes first. So a reader takes the commits in
+the order the sequencer took them, merges each, and asks again with
+`group_fetch` at its new epoch and from the last position it read.
+Nothing from the mailbox is held for a later epoch (13.6): a handshake
+found there from an epoch before the reader's own is passed over
+without a word (it is the reader's own commit coming back, or one it
+took by envelope), and one from an epoch after it is dropped and is
+only a reason to ask the sequencer where the group stands, by a
+self-update, as a dropped one is in 13.6. A `stands` past the reader's
+own epoch is noted for the next self-update to settle, and never taken
+for more: a page can overtake the envelope that carries a commit.
+
+Positions are the relay's, increasing but not contiguous within a
+group, and start at 1, so `since = 0` reads from the start. A client
+keeps, per group, the last position it read, and reads from there
+after every reconnect. A message can reach a reader both as an item
+and by envelope (a post that was refused and then went in, a commit
+sealed to all); a client remembers the SHA-256 of the last 512 MLS
+messages it read in each group and passes a second copy over.
+
+**What the relay keeps.** Per group, the items, each with the epoch it
+was filed under and when it arrived, and the capability hashes of the
+epochs still in reach. Items expire with messages (30 days by
+default), go when the group is over its own cap (the oldest first,
+7.4), and go with the group's sequencer entry; a capability goes once
+it is older than both the oldest item held and the three epochs before
+the current one. A retired entry (13.5) opens nothing. A member that
+was away so long that the commit it needed went is in the position of
+13.6's: the mailbox stops at the next epoch's first item, the
+sequencer stands past it, and it rejoins (13.8).
+
+**Connections.** Both frames go on any connection: a client uses its
+anonymous connection while it is up, as for the sequencer, so the
+relay does not learn which identity posts or reads. A connection reads
+up to 1024 groups at once.
+
+**Mixed versions.** Each side falls back on its own, as 15.1 asks. A
+relay without `group_mailbox` gets no `mailbox` or `data` fields and no
+`group_post` or `group_fetch`, and its clients declare no `0xF004`. A
+relay that drops the feature (its operator turned it off, or it was
+rolled back) refuses posts and fetches, and every sender falls back to
+envelopes; a client whose relay no longer offers it stops declaring
+`0xF004` at its next refresh. Leaves that do not declare it are sent
+envelopes for as long as the group has them.
 
 ## 14. Devices
 

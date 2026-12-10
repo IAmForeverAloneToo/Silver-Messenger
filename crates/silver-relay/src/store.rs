@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::Context;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use silver_protocol::encoding::b64_array;
-use silver_protocol::group::{GroupId, token_hash};
+use silver_protocol::group::{GroupId, MAILBOX_PAST_EPOCHS, mailbox_hash, token_hash};
 use silver_protocol::prekey::OneTimePrekey;
 use silver_protocol::transparency::{EntryKind, Hash, LogEntry, LogHead, LogPosition, subject};
 use silver_protocol::wire::KeyPackageDeposit;
@@ -113,6 +113,26 @@ pub(crate) const DEVICE_REVOCATIONS_BY_ACCOUNT: TableDefinition<(&[u8], &[u8]), 
 /// another address; what is queued at one sits in `MAILBOX` under
 /// [`address_mailbox`].
 pub(crate) const ADDRESSES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addresses");
+/// `(group id, seq) -> epoch (8 BE) || received_at_ms (8 BE) || item`: the
+/// group mailboxes (`docs/PROTOCOL.md` section 13.11), one sealed item per
+/// post or commit, read by every member and so never removed on
+/// acknowledgement. `seq` comes from the mailbox counter, so it rises
+/// within a group and is never reused.
+pub(crate) const GROUP_ITEMS: TableDefinition<(&[u8], u64), &[u8]> =
+    TableDefinition::new("group_items");
+/// `(group id, epoch) -> SHA-256 of the epoch's mailbox capability`, for
+/// every epoch whose items the mailbox may still hold and the three
+/// before the current one.
+pub(crate) const GROUP_CAPS: TableDefinition<(&[u8], u64), &[u8]> =
+    TableDefinition::new("group_caps");
+/// `group id -> (items, bytes)` held in its mailbox, for its cap.
+pub(crate) const GROUP_USAGE: TableDefinition<&[u8], (u64, u64)> =
+    TableDefinition::new("group_usage");
+/// Bytes held in every group mailbox together. Kept apart from
+/// [`MAILBOX_BYTES`], which a relay from before the group mailbox would
+/// never bring down again, and checked with it against the cap over every
+/// mailbox.
+const GROUP_ITEM_BYTES: &str = "group_item_bytes";
 /// The next deposit sequence number for key packages.
 const NEXT_KEY_PACKAGE: &str = "next_key_package";
 
@@ -438,6 +458,14 @@ pub struct Stats {
     /// Private mailbox addresses (`docs/PROTOCOL.md` section 7.6).
     #[serde(default)]
     pub addresses: u64,
+    /// Group mailboxes holding anything, the items in them, and their
+    /// bytes (`docs/PROTOCOL.md` section 13.11).
+    #[serde(default)]
+    pub group_mailboxes: u64,
+    #[serde(default)]
+    pub group_items: u64,
+    #[serde(default)]
+    pub group_item_bytes: u64,
 }
 
 /// What one pass over the group sequencer's entries changed.
@@ -447,6 +475,47 @@ pub struct GroupSweep {
     pub retired: usize,
     /// Headstones past their grace period, dropped; their ids are free.
     pub dropped: usize,
+}
+
+/// What a group mailbox says to a post.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Posted {
+    /// In the mailbox at this position.
+    Stored(u64),
+    /// The group has no live sequencer entry.
+    NoEntry,
+    /// No capability is held for that epoch.
+    NoCap,
+    /// The capability is not the epoch's.
+    Forbidden,
+    /// Not an epoch a post is taken for; the entry stands here.
+    Stale(u64),
+    /// The relay holds as much queued mail as it will.
+    StorageFull,
+}
+
+/// Whether a capability opens a group's mailbox at an epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapCheck {
+    /// It does; the sequencer entry stands at this epoch.
+    Opens(u64),
+    NoEntry,
+    NoCap,
+    Forbidden,
+}
+
+/// One page of a group mailbox for a reader of some epoch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ItemsPage {
+    /// `(seq, epoch, item)` in mailbox order.
+    pub items: Vec<(u64, u64, Vec<u8>)>,
+    /// The last position looked at and either handed out or passed over
+    /// as too old for the reader: where the next page starts after.
+    pub through: Option<u64>,
+    /// The page stopped at an item from a later epoch than the reader's.
+    pub blocked: bool,
+    /// The page stopped at its size, with more after it.
+    pub full: bool,
 }
 
 /// What the epoch sequencer says to a create or a commit.
@@ -684,6 +753,9 @@ impl Store {
         txn.open_table(DEVICE_REVOCATIONS)?;
         txn.open_table(DEVICE_REVOCATIONS_BY_ACCOUNT)?;
         txn.open_table(ADDRESSES)?;
+        txn.open_table(GROUP_ITEMS)?;
+        txn.open_table(GROUP_CAPS)?;
+        txn.open_table(GROUP_USAGE)?;
         Ok(())
     }
 
@@ -1780,11 +1852,17 @@ impl Store {
     /// schedule and nobody else can. So an id that has been used cannot be
     /// taken over by whoever asks for it first — a member who left, above
     /// all — for as long as the headstone stands.
+    ///
+    /// `mailbox`, the hash of the epoch's mailbox capability, is kept when
+    /// the create stands and none is held for that epoch yet: the members
+    /// of an epoch an older client committed to, which sent none, fill it
+    /// in this way (`docs/PROTOCOL.md` section 13.11).
     pub fn group_create(
         &self,
         group: &GroupId,
         epoch: u64,
         next: [u8; 32],
+        mailbox: Option<[u8; 32]>,
         now_ms: u64,
     ) -> anyhow::Result<Sequenced> {
         let key = group.as_bytes().as_slice();
@@ -1795,7 +1873,8 @@ impl Store {
             if !same {
                 return Ok(Sequenced::Exists(entry.epoch));
             }
-            if entry.retired_at_ms.is_none() {
+            let cap_missing = mailbox.is_some() && self.group_cap(key, epoch)?.is_none();
+            if entry.retired_at_ms.is_none() && !cap_missing {
                 return Ok(Sequenced::Stands(epoch));
             }
         }
@@ -1832,6 +1911,12 @@ impl Store {
                 }
             }
         };
+        if let (Sequenced::Stands(_), Some(mailbox)) = (outcome, mailbox) {
+            let mut caps = txn.open_table(GROUP_CAPS)?;
+            if caps.get((key, epoch))?.is_none() {
+                caps.insert((key, epoch), mailbox.as_slice())?;
+            }
+        }
         txn.commit()?;
         Ok(outcome)
     }
@@ -1849,16 +1934,40 @@ impl Store {
         next: [u8; 32],
         now_ms: u64,
     ) -> anyhow::Result<Sequenced> {
+        self.group_commit_with(group, epoch, token, next, None, None, now_ms)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Store::group_commit`] with what the group mailbox adds
+    /// (`docs/PROTOCOL.md` section 13.11): `mailbox`, the hash of the new
+    /// epoch's capability, is kept with it, and `item`, the commit sealed
+    /// as an item, is appended under the epoch it leaves in the same
+    /// transaction that moves the entry, so a reader finds the commits in
+    /// epoch order. The position it went in at comes back with the
+    /// outcome; none when there was no item, or no room for it under
+    /// `limits.max_total_bytes`, and the commit then moves the entry all
+    /// the same, since its fan-out goes by envelope instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_commit_with(
+        &self,
+        group: &GroupId,
+        epoch: u64,
+        token: &[u8; 32],
+        next: [u8; 32],
+        mailbox: Option<[u8; 32]>,
+        item: Option<(&[u8], Limits)>,
+        now_ms: u64,
+    ) -> anyhow::Result<(Sequenced, Option<u64>)> {
         let key = group.as_bytes().as_slice();
         // A commit that would be refused is refused from a read: wrong
         // guesses at a group's token cost no write transaction.
         match self.group_entry(key)? {
-            None => return Ok(Sequenced::NotFound),
+            None => return Ok((Sequenced::NotFound, None)),
             Some(entry) if entry.epoch != epoch || entry.epoch == u64::MAX => {
-                return Ok(Sequenced::Stale(entry.epoch));
+                return Ok((Sequenced::Stale(entry.epoch), None));
             }
             Some(entry) if !bool::from(token_hash(token).ct_eq(&entry.next)) => {
-                return Ok(Sequenced::Forbidden);
+                return Ok((Sequenced::Forbidden, None));
             }
             Some(_) => {}
         }
@@ -1894,8 +2003,18 @@ impl Store {
                 }
             }
         };
+        let mut seq = None;
+        if let Sequenced::Stands(now_at) = outcome {
+            if let Some(mailbox) = mailbox {
+                txn.open_table(GROUP_CAPS)?
+                    .insert((key, now_at), mailbox.as_slice())?;
+            }
+            if let Some((item, limits)) = item {
+                seq = append_item_in(&txn, key, epoch, item, now_ms, limits)?;
+            }
+        }
         txn.commit()?;
-        Ok(outcome)
+        Ok((outcome, seq))
     }
 
     /// `group`'s sequencer entry as it stands, read without a write.
@@ -1905,6 +2024,198 @@ impl Store {
             .get(key)?
             .map(|g| serde_json::from_slice(g.value()).context("stored group entry is unreadable"))
             .transpose()
+    }
+
+    /// The capability hash held for `group` at `epoch`, read without a
+    /// write.
+    fn group_cap(&self, key: &[u8], epoch: u64) -> anyhow::Result<Option<[u8; 32]>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(GROUP_CAPS)?;
+        let held = table.get((key, epoch))?;
+        Ok(held.and_then(|h| h.value().try_into().ok()))
+    }
+
+    /// Whether `cap` opens `group`'s mailbox at `epoch`: the group has a
+    /// live sequencer entry and `cap` hashes to what is held for that
+    /// epoch. Any epoch whose capability is still held opens it, so a
+    /// member who was away reads from where it stopped.
+    pub fn group_cap_check(
+        &self,
+        group: &GroupId,
+        epoch: u64,
+        cap: &[u8; 32],
+    ) -> anyhow::Result<CapCheck> {
+        let key = group.as_bytes().as_slice();
+        let stands = match self.group_entry(key)? {
+            Some(entry) if entry.retired_at_ms.is_none() => entry.epoch,
+            _ => return Ok(CapCheck::NoEntry),
+        };
+        match self.group_cap(key, epoch)? {
+            None => Ok(CapCheck::NoCap),
+            Some(held) if bool::from(mailbox_hash(cap).ct_eq(&held)) => Ok(CapCheck::Opens(stands)),
+            Some(_) => Ok(CapCheck::Forbidden),
+        }
+    }
+
+    /// Append a sealed item to `group`'s mailbox under `epoch`, shown with
+    /// that epoch's capability. Only the current epoch and the
+    /// [`MAILBOX_PAST_EPOCHS`] before it post: application messages read
+    /// for that long after their epoch, and nothing older is any use to a
+    /// member. The oldest items go when the group is over its own cap;
+    /// the post is refused when every mailbox together is over
+    /// `limits.max_total_bytes`.
+    pub fn group_post(
+        &self,
+        group: &GroupId,
+        epoch: u64,
+        cap: &[u8; 32],
+        item: &[u8],
+        now_ms: u64,
+        limits: Limits,
+    ) -> anyhow::Result<Posted> {
+        let key = group.as_bytes().as_slice();
+        // Refused from a read wherever it would be refused, so a stranger
+        // guessing at capabilities costs no write transaction.
+        let stands = match self.group_cap_check(group, epoch, cap)? {
+            CapCheck::Opens(stands) => stands,
+            CapCheck::NoEntry => return Ok(Posted::NoEntry),
+            CapCheck::NoCap if epoch <= self.group_epoch(group)?.unwrap_or(0) => {
+                return Ok(Posted::NoCap);
+            }
+            CapCheck::NoCap => return Ok(Posted::Stale(self.group_epoch(group)?.unwrap_or(0))),
+            CapCheck::Forbidden => return Ok(Posted::Forbidden),
+        };
+        if epoch > stands || epoch.saturating_add(MAILBOX_PAST_EPOCHS) < stands {
+            return Ok(Posted::Stale(stands));
+        }
+        let txn = self.db.begin_write()?;
+        let seq = append_item_in(&txn, key, epoch, item, now_ms, limits)?;
+        txn.commit()?;
+        Ok(match seq {
+            Some(seq) => Posted::Stored(seq),
+            None => Posted::StorageFull,
+        })
+    }
+
+    /// The items of `group`'s mailbox after position `since` that a
+    /// reader at `epoch` is shown, a page at a time: those from `epoch`
+    /// and the [`MAILBOX_PAST_EPOCHS`] before it, in order, stopping
+    /// before the first item from a later epoch, which the reader cannot
+    /// open yet and whose commit it has to take first. Older items are
+    /// passed over. The capability is checked by
+    /// [`Store::group_cap_check`] when the reader asks; this only reads.
+    pub fn group_items(
+        &self,
+        group: &GroupId,
+        epoch: u64,
+        since: u64,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> anyhow::Result<ItemsPage> {
+        let key = group.as_bytes().as_slice();
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(GROUP_ITEMS)?;
+        let mut page = ItemsPage::default();
+        let mut bytes = 0;
+        let Some(start) = since.checked_add(1) else {
+            return Ok(page);
+        };
+        for row in table.range((key, start)..=(key, u64::MAX))? {
+            let (k, v) = row?;
+            let seq = k.value().1;
+            let (item_epoch, _, data) = decode_item(v.value())?;
+            if item_epoch > epoch {
+                page.blocked = true;
+                break;
+            }
+            if item_epoch.saturating_add(MAILBOX_PAST_EPOCHS) < epoch {
+                page.through = Some(seq);
+                continue;
+            }
+            if !page.items.is_empty()
+                && (page.items.len() >= max_items || bytes + data.len() > max_bytes)
+            {
+                page.full = true;
+                break;
+            }
+            bytes += data.len();
+            page.items.push((seq, item_epoch, data.to_vec()));
+            page.through = Some(seq);
+        }
+        Ok(page)
+    }
+
+    /// Drop group items received before `cutoff_ms`, the mailbox of every
+    /// group with no sequencer entry left, and the capabilities no reader
+    /// can use any more: those of epochs older than both the oldest item
+    /// still held for the group and the three before its current epoch.
+    /// Returns how many items went.
+    pub fn expire_group_items(&self, cutoff_ms: u64) -> anyhow::Result<usize> {
+        let txn = self.db.begin_write()?;
+        let mut removed = 0;
+        {
+            let groups = txn.open_table(GROUPS)?;
+            let mut items = txn.open_table(GROUP_ITEMS)?;
+            let mut usage = txn.open_table(GROUP_USAGE)?;
+            let mut caps = txn.open_table(GROUP_CAPS)?;
+            let mut meta = txn.open_table(META)?;
+            // Where each group stands, for the groups that have items or
+            // capabilities; `None` for one whose entry has gone.
+            let mut stands: std::collections::BTreeMap<Vec<u8>, Option<u64>> =
+                std::collections::BTreeMap::new();
+            for row in caps.iter()? {
+                let (k, _) = row?;
+                stands.entry(k.value().0.to_vec()).or_insert(None);
+            }
+            for row in usage.iter()? {
+                let (k, _) = row?;
+                stands.entry(k.value().to_vec()).or_insert(None);
+            }
+            for (group, at) in stands.iter_mut() {
+                if let Some(entry) = groups.get(group.as_slice())? {
+                    let entry: GroupEntry = serde_json::from_slice(entry.value())
+                        .context("stored group entry is unreadable")?;
+                    *at = Some(entry.epoch);
+                }
+            }
+            for (group, at) in &stands {
+                let key = group.as_slice();
+                let mut victims = Vec::new();
+                let mut oldest_kept = None;
+                for row in items.range((key, 0)..=(key, u64::MAX))? {
+                    let (k, v) = row?;
+                    let (epoch, received_at, _) = decode_item(v.value())?;
+                    if at.is_none() || received_at < cutoff_ms {
+                        victims.push((k.value().1, v.value().len() as u64));
+                    } else if oldest_kept.is_none() {
+                        oldest_kept = Some(epoch);
+                    }
+                }
+                for (seq, size) in victims {
+                    if items.remove((key, seq))?.is_some() {
+                        adjust_usage(&mut usage, key, 1, size)?;
+                        take_from(&mut meta, GROUP_ITEM_BYTES, size)?;
+                        removed += 1;
+                    }
+                }
+                let floor = match at {
+                    None => u64::MAX,
+                    Some(at) => {
+                        let recent = at.saturating_sub(MAILBOX_PAST_EPOCHS);
+                        oldest_kept.map_or(recent, |oldest| oldest.min(recent))
+                    }
+                };
+                let stale: Vec<u64> = caps
+                    .range((key, 0)..(key, floor))?
+                    .map(|row| row.map(|(k, _)| k.value().1))
+                    .collect::<Result<_, _>>()?;
+                for epoch in stale {
+                    caps.remove((key, epoch))?;
+                }
+            }
+        }
+        txn.commit()?;
+        Ok(removed)
     }
 
     /// Where `group`'s sequencer entry stands, if it has one.
@@ -2412,6 +2723,13 @@ impl Store {
             stats.messages += count;
             stats.bytes += bytes;
         }
+        for item in txn.open_table(GROUP_USAGE)?.iter()? {
+            let (_, value) = item?;
+            let (count, bytes) = value.value();
+            stats.group_mailboxes += 1;
+            stats.group_items += count;
+            stats.group_item_bytes += bytes;
+        }
         Ok(stats)
     }
 }
@@ -2699,6 +3017,73 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> anyhow::Result<()>
         }
     }
     Ok(())
+}
+
+/// Append `item` to the mailbox of the group keyed `key`, under `epoch`:
+/// its position, or `None` when every mailbox together is over
+/// `limits.max_total_bytes`. The group's oldest items make room when it is
+/// over its own cap (`limits.max_messages` items, `limits.max_bytes`).
+fn append_item_in(
+    txn: &redb::WriteTransaction,
+    key: &[u8],
+    epoch: u64,
+    item: &[u8],
+    now_ms: u64,
+    limits: Limits,
+) -> anyhow::Result<Option<u64>> {
+    let mut value = Vec::with_capacity(16 + item.len());
+    value.extend_from_slice(&epoch.to_be_bytes());
+    value.extend_from_slice(&now_ms.to_be_bytes());
+    value.extend_from_slice(item);
+    let size = value.len() as u64;
+    let mut meta = txn.open_table(META)?;
+    let held = meta.get(MAILBOX_BYTES)?.map(|g| g.value()).unwrap_or(0);
+    let in_groups = meta.get(GROUP_ITEM_BYTES)?.map(|g| g.value()).unwrap_or(0);
+    if limits.max_total_bytes > 0
+        && held.saturating_add(in_groups).saturating_add(size) > limits.max_total_bytes
+    {
+        return Ok(None);
+    }
+    let mut items = txn.open_table(GROUP_ITEMS)?;
+    let mut usage = txn.open_table(GROUP_USAGE)?;
+    let (mut count, mut bytes) = usage.get(key)?.map(|g| g.value()).unwrap_or((0, 0));
+    let mut freed = 0u64;
+    while count > 0
+        && ((limits.max_messages > 0 && count >= limits.max_messages)
+            || (limits.max_bytes > 0 && bytes.saturating_add(size) > limits.max_bytes))
+    {
+        let oldest = items
+            .range((key, 0)..=(key, u64::MAX))?
+            .next()
+            .transpose()?
+            .map(|(k, v)| (k.value().1, v.value().len() as u64));
+        let Some((seq, gone)) = oldest else {
+            break;
+        };
+        items.remove((key, seq))?;
+        count -= 1;
+        bytes = bytes.saturating_sub(gone);
+        freed += gone;
+    }
+    // Positions start at 1, so that a reader with nothing read yet asks
+    // for what comes after 0.
+    let seq = meta.get(NEXT_SEQ)?.map(|g| g.value()).unwrap_or(0).max(1);
+    meta.insert(NEXT_SEQ, seq + 1)?;
+    meta.insert(
+        GROUP_ITEM_BYTES,
+        in_groups.saturating_sub(freed).saturating_add(size),
+    )?;
+    items.insert((key, seq), value.as_slice())?;
+    usage.insert(key, (count + 1, bytes + size))?;
+    Ok(Some(seq))
+}
+
+/// An item as stored: `(epoch, received_at_ms, sealed bytes)`.
+fn decode_item(bytes: &[u8]) -> anyhow::Result<(u64, u64, &[u8])> {
+    anyhow::ensure!(bytes.len() >= 16, "stored group item is too short");
+    let epoch = u64::from_be_bytes(bytes[..8].try_into().expect("8 bytes"));
+    let received_at = u64::from_be_bytes(bytes[8..16].try_into().expect("8 bytes"));
+    Ok((epoch, received_at, &bytes[16..]))
 }
 
 /// Subtract from a counter in `META`, never below zero.
@@ -3001,6 +3386,314 @@ mod tests {
         assert_eq!(store.stats().unwrap().key_packages, 0);
     }
 
+    /// A group at epoch 0 whose capability is `cap(0)`, moved on by
+    /// `commits` commits, each keeping `cap(e)` for the epoch it makes.
+    fn mailbox_group(store: &Store, group: &GroupId, commits: u64) {
+        let token = |e: u64| [e as u8 + 10; 32];
+        assert_eq!(
+            store
+                .group_create(
+                    group,
+                    0,
+                    token_hash(&token(0)),
+                    Some(mailbox_hash(&cap(0))),
+                    1
+                )
+                .unwrap(),
+            Sequenced::Stands(0)
+        );
+        for e in 0..commits {
+            let (outcome, seq) = store
+                .group_commit_with(
+                    group,
+                    e,
+                    &token(e),
+                    token_hash(&token(e + 1)),
+                    Some(mailbox_hash(&cap(e + 1))),
+                    None,
+                    2,
+                )
+                .unwrap();
+            assert_eq!((outcome, seq), (Sequenced::Stands(e + 1), None));
+        }
+    }
+
+    fn cap(epoch: u64) -> [u8; 32] {
+        [epoch as u8 + 100; 32]
+    }
+
+    fn page_of(
+        store: &Store,
+        group: &GroupId,
+        epoch: u64,
+        since: u64,
+    ) -> (Vec<(u64, Vec<u8>)>, bool) {
+        let page = store.group_items(group, epoch, since, 64, 1 << 20).unwrap();
+        (
+            page.items.into_iter().map(|(_, e, d)| (e, d)).collect(),
+            page.blocked,
+        )
+    }
+
+    #[test]
+    fn a_group_mailbox_files_items_in_the_order_the_commits_went() {
+        let store = Store::in_memory().unwrap();
+        let group = GroupId([3; 32]);
+        let limits = Limits::default();
+        mailbox_group(&store, &group, 0);
+        // Only the epoch's capability opens it, and only for an epoch the
+        // relay has one for.
+        assert_eq!(
+            store
+                .group_post(&group, 0, &cap(9), b"x", 3, limits)
+                .unwrap(),
+            Posted::Forbidden
+        );
+        assert_eq!(
+            store
+                .group_post(&group, 1, &cap(1), b"x", 3, limits)
+                .unwrap(),
+            Posted::Stale(0)
+        );
+        assert_eq!(
+            store
+                .group_post(&GroupId([4; 32]), 0, &cap(0), b"x", 3, limits)
+                .unwrap(),
+            Posted::NoEntry
+        );
+        let Posted::Stored(first) = store
+            .group_post(&group, 0, &cap(0), b"hello", 3, limits)
+            .unwrap()
+        else {
+            panic!("the post was refused");
+        };
+        assert!(
+            first >= 1,
+            "positions start at 1, so 0 reads from the start"
+        );
+        // The commit leaving epoch 0 goes in with the move.
+        let (outcome, seq) = store
+            .group_commit_with(
+                &group,
+                0,
+                &[10; 32],
+                token_hash(&[11; 32]),
+                Some(mailbox_hash(&cap(1))),
+                Some((b"commit", limits)),
+                4,
+            )
+            .unwrap();
+        assert_eq!(outcome, Sequenced::Stands(1));
+        assert!(seq.is_some_and(|s| s > first));
+        assert!(matches!(
+            store
+                .group_post(&group, 1, &cap(1), b"after", 5, limits)
+                .unwrap(),
+            Posted::Stored(_)
+        ));
+        // A member still at epoch 0 is held at the first item of epoch 1:
+        // it has the commit to take first.
+        assert_eq!(
+            page_of(&store, &group, 0, 0),
+            (vec![(0, b"hello".to_vec()), (0, b"commit".to_vec())], true)
+        );
+        // A late post at the epoch left still goes in, and is read at the
+        // next.
+        assert!(matches!(
+            store
+                .group_post(&group, 0, &cap(0), b"late", 6, limits)
+                .unwrap(),
+            Posted::Stored(_)
+        ));
+        let (items, blocked) = page_of(&store, &group, 1, 0);
+        assert!(!blocked);
+        assert_eq!(
+            items,
+            vec![
+                (0, b"hello".to_vec()),
+                (0, b"commit".to_vec()),
+                (1, b"after".to_vec()),
+                (0, b"late".to_vec()),
+            ]
+        );
+        // Filling in a capability changes none that is held, and a create
+        // with other values fills nothing in.
+        assert_eq!(
+            store
+                .group_create(
+                    &group,
+                    1,
+                    token_hash(&[11; 32]),
+                    Some(mailbox_hash(&cap(7))),
+                    7
+                )
+                .unwrap(),
+            Sequenced::Stands(1)
+        );
+        assert_eq!(
+            store.group_cap_check(&group, 1, &cap(1)).unwrap(),
+            CapCheck::Opens(1)
+        );
+        let stats = store.stats().unwrap();
+        assert_eq!((stats.group_mailboxes, stats.group_items), (1, 4));
+    }
+
+    #[test]
+    fn a_member_fills_in_the_capability_an_older_commit_left_out() {
+        let store = Store::in_memory().unwrap();
+        let group = GroupId([5; 32]);
+        assert_eq!(
+            store
+                .group_create(&group, 0, token_hash(&[10; 32]), None, 1)
+                .unwrap(),
+            Sequenced::Stands(0)
+        );
+        // A commit from a client without the mailbox keeps no capability.
+        assert_eq!(
+            store
+                .group_commit(&group, 0, &[10; 32], token_hash(&[11; 32]), 2)
+                .unwrap(),
+            Sequenced::Stands(1)
+        );
+        assert_eq!(
+            store.group_cap_check(&group, 1, &cap(1)).unwrap(),
+            CapCheck::NoCap
+        );
+        assert_eq!(
+            store
+                .group_post(&group, 1, &cap(1), b"x", 3, Limits::default())
+                .unwrap(),
+            Posted::NoCap
+        );
+        // Not with the wrong token's hash, nor for another epoch.
+        assert_eq!(
+            store
+                .group_create(
+                    &group,
+                    1,
+                    token_hash(&[12; 32]),
+                    Some(mailbox_hash(&cap(1))),
+                    4
+                )
+                .unwrap(),
+            Sequenced::Exists(1)
+        );
+        assert_eq!(
+            store.group_cap_check(&group, 1, &cap(1)).unwrap(),
+            CapCheck::NoCap
+        );
+        // A member of epoch 1 can.
+        assert_eq!(
+            store
+                .group_create(
+                    &group,
+                    1,
+                    token_hash(&[11; 32]),
+                    Some(mailbox_hash(&cap(1))),
+                    5
+                )
+                .unwrap(),
+            Sequenced::Stands(1)
+        );
+        assert_eq!(
+            store.group_cap_check(&group, 1, &cap(1)).unwrap(),
+            CapCheck::Opens(1)
+        );
+    }
+
+    #[test]
+    fn a_group_mailbox_takes_posts_for_four_epochs_and_keeps_to_its_caps() {
+        let store = Store::in_memory().unwrap();
+        let group = GroupId([6; 32]);
+        mailbox_group(&store, &group, 5);
+        let limits = Limits {
+            max_messages: 3,
+            max_bytes: 0,
+            max_total_bytes: 0,
+        };
+        assert_eq!(
+            store
+                .group_post(&group, 1, &cap(1), b"x", 3, limits)
+                .unwrap(),
+            Posted::Stale(5)
+        );
+        for (n, epoch) in [2u64, 3, 4, 5, 5].into_iter().enumerate() {
+            assert!(matches!(
+                store
+                    .group_post(&group, epoch, &cap(epoch), &[n as u8; 10], 3, limits)
+                    .unwrap(),
+                Posted::Stored(_)
+            ));
+        }
+        // The oldest went to make room.
+        let (items, _) = page_of(&store, &group, 5, 0);
+        assert_eq!(
+            items,
+            vec![(4, vec![2; 10]), (5, vec![3; 10]), (5, vec![4; 10])]
+        );
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.group_items, 3);
+        // Every mailbox together is held to the relay's total.
+        let full = Limits {
+            max_messages: 0,
+            max_bytes: 0,
+            max_total_bytes: stats.group_item_bytes + 20,
+        };
+        assert_eq!(
+            store
+                .group_post(&group, 5, &cap(5), &[9; 40], 4, full)
+                .unwrap(),
+            Posted::StorageFull
+        );
+        // A reader at epoch 5 is not shown what is older than epoch 2.
+        let page = store.group_items(&group, 5, 0, 1, 1 << 20).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.full, "one item a page: there is more");
+    }
+
+    #[test]
+    fn group_items_and_capabilities_expire() {
+        let store = Store::in_memory().unwrap();
+        let group = GroupId([7; 32]);
+        mailbox_group(&store, &group, 6);
+        let limits = Limits::default();
+        assert!(matches!(
+            store
+                .group_post(&group, 4, &cap(4), b"old", 10, limits)
+                .unwrap(),
+            Posted::Stored(_)
+        ));
+        assert!(matches!(
+            store
+                .group_post(&group, 6, &cap(6), b"new", 50, limits)
+                .unwrap(),
+            Posted::Stored(_)
+        ));
+        // The capabilities of epochs no reader can use any more go; those
+        // back to the oldest item kept stay.
+        assert_eq!(store.expire_group_items(20).unwrap(), 1);
+        assert_eq!(
+            store.group_cap_check(&group, 2, &cap(2)).unwrap(),
+            CapCheck::NoCap
+        );
+        assert_eq!(
+            store.group_cap_check(&group, 3, &cap(3)).unwrap(),
+            CapCheck::Opens(6)
+        );
+        let stats = store.stats().unwrap();
+        assert_eq!((stats.group_items, stats.group_mailboxes), (1, 1));
+        assert_eq!(store.expire_group_items(60).unwrap(), 1);
+        let stats = store.stats().unwrap();
+        assert_eq!(
+            (
+                stats.group_items,
+                stats.group_mailboxes,
+                stats.group_item_bytes
+            ),
+            (0, 0, 0)
+        );
+    }
+
     #[test]
     fn the_sequencer_orders_commits_and_refuses_the_rest() {
         let store = Store::in_memory().unwrap();
@@ -3013,16 +3706,22 @@ mod tests {
             Sequenced::NotFound
         );
         assert_eq!(
-            store.group_create(&group, 0, token_hash(&t0), 1).unwrap(),
+            store
+                .group_create(&group, 0, token_hash(&t0), None, 1)
+                .unwrap(),
             Sequenced::Stands(0)
         );
         // Idempotent for the same values, refused for others.
         assert_eq!(
-            store.group_create(&group, 0, token_hash(&t0), 2).unwrap(),
+            store
+                .group_create(&group, 0, token_hash(&t0), None, 2)
+                .unwrap(),
             Sequenced::Stands(0)
         );
         assert_eq!(
-            store.group_create(&group, 1, token_hash(&t0), 2).unwrap(),
+            store
+                .group_create(&group, 1, token_hash(&t0), None, 2)
+                .unwrap(),
             Sequenced::Exists(0)
         );
         assert_eq!(
@@ -3076,11 +3775,15 @@ mod tests {
         // Nobody outside the group at that epoch can raise it: not with
         // another epoch, and not with another token's hash.
         assert_eq!(
-            store.group_create(&group, 3, token_hash(&t2), 6).unwrap(),
+            store
+                .group_create(&group, 3, token_hash(&t2), None, 6)
+                .unwrap(),
             Sequenced::Exists(2)
         );
         assert_eq!(
-            store.group_create(&group, 2, token_hash(&t1), 6).unwrap(),
+            store
+                .group_create(&group, 2, token_hash(&t1), None, 6)
+                .unwrap(),
             Sequenced::Exists(2)
         );
         assert_eq!(
@@ -3091,7 +3794,9 @@ mod tests {
         );
         // A member has both, and either one raises it.
         assert_eq!(
-            store.group_create(&group, 2, token_hash(&t2), 6).unwrap(),
+            store
+                .group_create(&group, 2, token_hash(&t2), None, 6)
+                .unwrap(),
             Sequenced::Stands(2)
         );
         assert_eq!(store.group_count().unwrap(), 1);
@@ -3131,7 +3836,9 @@ mod tests {
             Sequenced::NotFound
         );
         assert_eq!(
-            store.group_create(&group, 9, token_hash(&t1), 11).unwrap(),
+            store
+                .group_create(&group, 9, token_hash(&t1), None, 11)
+                .unwrap(),
             Sequenced::Stands(9)
         );
     }

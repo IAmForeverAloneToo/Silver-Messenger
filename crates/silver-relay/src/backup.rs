@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::store::{self, SCHEMA, SCHEMA_VERSION, Store};
 
 /// The backup format this relay writes and reads.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 const MAGIC: &[u8] = b"silver-relay-backup\n";
 /// The longest field a record may carry. A blob chunk is 64 KiB and a
 /// mailbox entry well under a megabyte, so this bounds what a corrupt
@@ -180,6 +180,22 @@ enum Record {
         addr: Vec<u8>,
         json: Vec<u8>,
     },
+    /// Format 4: group mailboxes, their items, capabilities and usage.
+    GroupItem {
+        group: Vec<u8>,
+        seq: u64,
+        item: Vec<u8>,
+    },
+    GroupCap {
+        group: Vec<u8>,
+        epoch: u64,
+        hash: Vec<u8>,
+    },
+    GroupUsage {
+        group: Vec<u8>,
+        items: u64,
+        bytes: u64,
+    },
 }
 
 impl Record {
@@ -209,6 +225,9 @@ impl Record {
             Self::DeviceRevocation { .. } => 22,
             Self::DeviceRevocationByAccount { .. } => 23,
             Self::Address { .. } => 24,
+            Self::GroupItem { .. } => 25,
+            Self::GroupCap { .. } => 26,
+            Self::GroupUsage { .. } => 27,
         }
     }
 
@@ -308,6 +327,25 @@ impl Record {
             Self::Address { addr, json } => {
                 put_bytes(w, addr)?;
                 put_bytes(w, json)
+            }
+            Self::GroupItem { group, seq, item } => {
+                put_bytes(w, group)?;
+                put_u64(w, *seq)?;
+                put_bytes(w, item)
+            }
+            Self::GroupCap { group, epoch, hash } => {
+                put_bytes(w, group)?;
+                put_u64(w, *epoch)?;
+                put_bytes(w, hash)
+            }
+            Self::GroupUsage {
+                group,
+                items,
+                bytes,
+            } => {
+                put_bytes(w, group)?;
+                put_u64(w, *items)?;
+                put_u64(w, *bytes)
             }
         }
     }
@@ -417,6 +455,21 @@ impl Record {
             24 => Self::Address {
                 addr: get_bytes(r)?,
                 json: get_bytes(r)?,
+            },
+            25 => Self::GroupItem {
+                group: get_bytes(r)?,
+                seq: get_u64(r)?,
+                item: get_bytes(r)?,
+            },
+            26 => Self::GroupCap {
+                group: get_bytes(r)?,
+                epoch: get_u64(r)?,
+                hash: get_bytes(r)?,
+            },
+            27 => Self::GroupUsage {
+                group: get_bytes(r)?,
+                items: get_u64(r)?,
+                bytes: get_u64(r)?,
             },
             other => bail!("record type {other} is not in backup format {FORMAT}"),
         })
@@ -617,6 +670,33 @@ fn each_record(
             json: v.value().to_vec(),
         })?;
     }
+    for item in txn.open_table(store::GROUP_ITEMS)?.iter()? {
+        let (k, v) = item?;
+        let (group, seq) = k.value();
+        emit(Record::GroupItem {
+            group: group.to_vec(),
+            seq,
+            item: v.value().to_vec(),
+        })?;
+    }
+    for item in txn.open_table(store::GROUP_CAPS)?.iter()? {
+        let (k, v) = item?;
+        let (group, epoch) = k.value();
+        emit(Record::GroupCap {
+            group: group.to_vec(),
+            epoch,
+            hash: v.value().to_vec(),
+        })?;
+    }
+    for item in txn.open_table(store::GROUP_USAGE)?.iter()? {
+        let (k, v) = item?;
+        let (items, bytes) = v.value();
+        emit(Record::GroupUsage {
+            group: k.value().to_vec(),
+            items,
+            bytes,
+        })?;
+    }
     Ok(())
 }
 
@@ -646,6 +726,9 @@ struct Tables<'t> {
     device_revocations: Table<'t, &'static [u8], &'static [u8]>,
     device_revocations_by_account: Table<'t, (&'static [u8], &'static [u8]), ()>,
     addresses: Table<'t, &'static [u8], &'static [u8]>,
+    group_items: Table<'t, (&'static [u8], u64), &'static [u8]>,
+    group_caps: Table<'t, (&'static [u8], u64), &'static [u8]>,
+    group_usage: Table<'t, &'static [u8], (u64, u64)>,
 }
 
 impl<'t> Tables<'t> {
@@ -675,6 +758,9 @@ impl<'t> Tables<'t> {
         txn.delete_table(store::DEVICE_REVOCATIONS)?;
         txn.delete_table(store::DEVICE_REVOCATIONS_BY_ACCOUNT)?;
         txn.delete_table(store::ADDRESSES)?;
+        txn.delete_table(store::GROUP_ITEMS)?;
+        txn.delete_table(store::GROUP_CAPS)?;
+        txn.delete_table(store::GROUP_USAGE)?;
         Ok(Self {
             bundles: txn.open_table(store::BUNDLES)?,
             one_time: txn.open_table(store::ONE_TIME)?,
@@ -700,6 +786,9 @@ impl<'t> Tables<'t> {
             device_revocations: txn.open_table(store::DEVICE_REVOCATIONS)?,
             device_revocations_by_account: txn.open_table(store::DEVICE_REVOCATIONS_BY_ACCOUNT)?,
             addresses: txn.open_table(store::ADDRESSES)?,
+            group_items: txn.open_table(store::GROUP_ITEMS)?,
+            group_caps: txn.open_table(store::GROUP_CAPS)?,
+            group_usage: txn.open_table(store::GROUP_USAGE)?,
         })
     }
 
@@ -790,6 +879,22 @@ impl<'t> Tables<'t> {
             }
             Record::Address { addr, json } => {
                 self.addresses.insert(addr.as_slice(), json.as_slice())?;
+            }
+            Record::GroupItem { group, seq, item } => {
+                self.group_items
+                    .insert((group.as_slice(), *seq), item.as_slice())?;
+            }
+            Record::GroupCap { group, epoch, hash } => {
+                self.group_caps
+                    .insert((group.as_slice(), *epoch), hash.as_slice())?;
+            }
+            Record::GroupUsage {
+                group,
+                items,
+                bytes,
+            } => {
+                self.group_usage
+                    .insert(group.as_slice(), (*items, *bytes))?;
             }
         }
         Ok(())
@@ -910,8 +1015,9 @@ fn get_header<R: Read>(r: &mut R) -> anyhow::Result<Header> {
     let header: Header =
         serde_json::from_slice(&line).context("the backup's header is unreadable")?;
     // Format 1 (0.7.0 and 0.8.0) is format 2 without the records 0.9.0
-    // added, and format 2 is format 3 without the mailbox addresses of
-    // 0.25.0, so both still load; a later format is refused.
+    // added, format 2 is format 3 without the mailbox addresses of 1.0.0,
+    // and format 3 is format 4 without the group mailboxes, so all of
+    // them still load; a later format is refused.
     ensure!(
         header.format <= FORMAT,
         "the backup is in format {}; this silver-relay {} reads formats up to {FORMAT}",
@@ -1258,9 +1364,30 @@ mod tests {
             .set_key_packages(&bob.user_id(), &[package(1), package(2)], Some(&package(9)))
             .unwrap();
         store.take_key_package(&bob.user_id(), 0).unwrap();
+        // Its mailbox: the epoch's capability, and an item posted with it.
+        let cap = [8; 32];
         store
-            .group_create(&silver_protocol::GroupId([5; 32]), 3, [6; 32], 60)
+            .group_create(
+                &silver_protocol::GroupId([5; 32]),
+                3,
+                [6; 32],
+                Some(silver_protocol::group::mailbox_hash(&cap)),
+                60,
+            )
             .unwrap();
+        assert!(matches!(
+            store
+                .group_post(
+                    &silver_protocol::GroupId([5; 32]),
+                    3,
+                    &cap,
+                    &[9; 80],
+                    61,
+                    Limits::default()
+                )
+                .unwrap(),
+            crate::store::Posted::Stored(_)
+        ));
         store
             .set_ban(
                 "address:203.0.113.9",
@@ -1344,6 +1471,11 @@ mod tests {
 
         // And it behaves the same.
         assert_eq!(restored.stats().unwrap(), store.stats().unwrap());
+        let page = restored
+            .group_items(&silver_protocol::GroupId([5; 32]), 3, 0, 64, 1 << 20)
+            .unwrap();
+        assert_eq!(page.items.len(), 1, "the group mailbox came back");
+        assert_eq!(page.items[0].2, vec![9; 80]);
         assert_eq!(restored.queued(&bob.user_id()).unwrap().len(), 3);
         assert_eq!(restored.queued(&carol.user_id()).unwrap().len(), 1);
         assert_eq!(

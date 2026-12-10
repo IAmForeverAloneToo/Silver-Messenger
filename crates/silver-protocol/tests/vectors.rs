@@ -41,9 +41,11 @@ use silver_protocol::envelope::{
     open_bytes, seal_bytes_unsigned_with_rng, seal_bytes_with_rng,
 };
 use silver_protocol::group::{
-    BlobRef, EXTENSION_GROUP, EXTENSION_SEAL, GroupBody, GroupId, GroupKind, GroupPlaintext,
-    INVITE_LINK_DOMAIN, JOIN_PROOF_DOMAIN, SEQUENCER_LABEL, SilverGroup, decode_seal_key,
-    encode_seal_key, join_proof, link_key, token_hash, verify_join_proof,
+    BlobRef, EXTENSION_GROUP, EXTENSION_MAILBOX, EXTENSION_SEAL, GroupBody, GroupId, GroupKind,
+    GroupPlaintext, INVITE_LINK_DOMAIN, ITEM_NONCE_BYTES, JOIN_PROOF_DOMAIN, MAILBOX_ITEM_DOMAIN,
+    MAILBOX_KEY_LABEL, MAILBOX_LABEL, SEQUENCER_LABEL, SilverGroup, decode_seal_key,
+    encode_seal_key, join_proof, link_key, mailbox_hash, open_item, seal_item_with_nonce,
+    token_hash, verify_join_proof,
 };
 use silver_protocol::identity::IdentitySecrets;
 use silver_protocol::lifecycle::{
@@ -2377,6 +2379,21 @@ enum GroupIn {
     },
     /// The plaintext of an application message.
     Plaintext(GroupPlaintext),
+    /// An item of the group mailbox (section 13.11): the epoch's
+    /// capability as the relay keeps it, and an inline group message
+    /// sealed under the epoch's item key with a fixed nonce. The
+    /// capability and the key are MLS exporter outputs, fixed here.
+    Mailbox {
+        #[serde(with = "b64_array")]
+        cap: [u8; 32],
+        #[serde(with = "b64_array")]
+        key: [u8; 32],
+        #[serde(with = "b64_array")]
+        nonce: [u8; ITEM_NONCE_BYTES],
+        group: GroupId,
+        epoch: u64,
+        mls: Bytes,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2407,6 +2424,16 @@ enum GroupOut {
     },
     Plaintext {
         encoded: String,
+    },
+    Mailbox {
+        extension_type: u16,
+        cap_label: String,
+        key_label: String,
+        #[serde(with = "b64_array")]
+        cap_hash: [u8; 32],
+        aad: Bytes,
+        body: Bytes,
+        item: Bytes,
     },
 }
 
@@ -2471,6 +2498,45 @@ fn replay_group(input: &GroupIn) -> GroupOut {
                 encoded: String::from_utf8(encoded).unwrap(),
             }
         }
+        GroupIn::Mailbox {
+            cap,
+            key,
+            nonce,
+            group,
+            epoch,
+            mls,
+        } => {
+            let body = Body::Group(GroupBody::inline(*group, GroupKind::Message, mls.0.clone()))
+                .encode()
+                .unwrap();
+            let item = seal_item_with_nonce(key, nonce, group, *epoch, &body).unwrap();
+            // By hand: the nonce, then XChaCha20-Poly1305 over the padded
+            // body, bound to the domain, the group and the epoch.
+            let mut aad = MAILBOX_ITEM_DOMAIN.to_vec();
+            aad.extend_from_slice(group.as_bytes());
+            aad.extend_from_slice(&epoch.to_be_bytes());
+            let sealed = XChaCha20Poly1305::new(key.into())
+                .encrypt(
+                    &XNonce::try_from(&nonce[..]).unwrap(),
+                    Payload {
+                        msg: &body,
+                        aad: &aad,
+                    },
+                )
+                .unwrap();
+            assert_eq!(item, [nonce.as_slice(), &sealed].concat());
+            assert_eq!(open_item(key, group, *epoch, &item).unwrap(), body);
+            assert!(open_item(key, group, epoch + 1, &item).is_err());
+            GroupOut::Mailbox {
+                extension_type: EXTENSION_MAILBOX,
+                cap_label: MAILBOX_LABEL.to_owned(),
+                key_label: MAILBOX_KEY_LABEL.to_owned(),
+                cap_hash: mailbox_hash(cap),
+                aad: Bytes(aad),
+                body: Bytes(body),
+                item: Bytes(item),
+            }
+        }
     }
 }
 
@@ -2480,9 +2546,11 @@ fn group() {
         "group.json",
         "What surrounds MLS in a group (PROTOCOL.md section 13): the group \
          context extension and the leaf seal-key extension as bytes, the \
-         invite link key and join proof, the sequencer token hash, and the \
-         plaintext of an application message. The MLS messages themselves \
-         follow RFC 9420 and are not fixed here.",
+         invite link key and join proof, the sequencer token hash, the \
+         plaintext of an application message, and an item of the group \
+         mailbox. The MLS messages themselves follow RFC 9420 and are not \
+         fixed here; nor are the exporter outputs, which the mailbox case \
+         takes as given.",
         vec![
             (
                 "extension",
@@ -2528,6 +2596,19 @@ fn group() {
                         hash: label32("log head"),
                     }),
                 }),
+            ),
+            (
+                "mailbox_item",
+                GroupIn::Mailbox {
+                    cap: label32("mailbox capability"),
+                    key: label32("mailbox item key"),
+                    nonce: label32("mailbox item nonce")[..ITEM_NONCE_BYTES]
+                        .try_into()
+                        .unwrap(),
+                    group: group_id(),
+                    epoch: 7,
+                    mls: Bytes(b"an MLS PrivateMessage, as RFC 9420 frames it".to_vec()),
+                },
             ),
         ],
         replay_group,

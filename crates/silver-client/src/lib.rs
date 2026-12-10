@@ -38,14 +38,14 @@ pub use addresses::{AddressBook, SharedAddresses};
 pub use backup::{BackupPayload, export_backup, import_backup, read_backup};
 pub use connection::{
     Client, ClientError, ClientEvent, DEFAULT_RELAY_URL, Delivery, KeyPackageStatus, Lookup,
-    Progress, SequencerAnswer, TransparencyEvent, observe_relay,
+    PostAnswer, Progress, SequencerAnswer, TransparencyEvent, observe_relay,
 };
 pub use cover::CoverSchedule;
 pub use devices::{DeviceState, DevicesFile, Linked, SharedDevices};
 pub use files::{FileInfo, human_size};
 pub use groups::{
     Change, ExpectedGroup, GroupError, GroupEvent, GroupLink, GroupRecord, GroupState, Groups,
-    HeldWelcome, MemberInfo, Outgoing, Staged,
+    HeldWelcome, MailboxWatch, MemberInfo, Outgoing, Post, Staged,
 };
 pub use invite::InviteLink;
 pub use linking::{

@@ -526,6 +526,8 @@ enum Internal {
         group: silver_protocol::group::GroupId,
         purpose: groups::Purpose,
         answer: Result<silver_client::SequencerAnswer, String>,
+        /// The relay appended the commit to the group mailbox.
+        appended: bool,
     },
     /// A group message's envelopes (and blobs) were handed to the relay.
     GroupSent {
@@ -535,12 +537,17 @@ enum Internal {
         /// The message the text answers, for the line it makes.
         reply_to: Option<String>,
         result: Result<(), String>,
+        /// Envelopes kept for members who read the group mailbox, not
+        /// needed: the post went in.
+        unused: Vec<String>,
     },
     /// A parked group message was fetched from the blob store.
     GroupParked {
         from: UserId,
         body: Box<silver_protocol::group::GroupBody>,
         chunks: Result<Vec<Vec<u8>>, String>,
+        /// It was read from the group mailbox.
+        mailbox: bool,
     },
     /// The relay answered the key package requests for `user` and each of
     /// their devices, in that order.
@@ -674,6 +681,16 @@ pub struct App {
     known_ids: RecentIds,
     /// Blob ids of parked group messages already fetched.
     fetched_blobs: RecentIds,
+    /// The group mailboxes asked for, at the epoch each was asked for at.
+    mailbox_watched: HashMap<silver_protocol::group::GroupId, u64>,
+    /// Group mailboxes the relay would not let us read, to ask for again
+    /// at the next maintenance pass.
+    mailbox_retry: HashSet<silver_protocol::group::GroupId>,
+    /// The epochs whose mailbox capability this client filled in, or
+    /// tried to: once each.
+    mailbox_filled: HashSet<(silver_protocol::group::GroupId, u64)>,
+    /// Where mailbox reads go to the connection, in order.
+    mailbox_tx: Option<mpsc::UnboundedSender<groups::WatchOp>>,
     /// The note that the Requests pane is full has been made.
     requests_full_noted: bool,
     /// Receipts waiting to go out.
@@ -977,6 +994,10 @@ impl App {
             rejoins: HashMap::new(),
             known_ids,
             fetched_blobs: RecentIds::new(FETCHED_BLOBS_CAP),
+            mailbox_watched: HashMap::new(),
+            mailbox_retry: HashSet::new(),
+            mailbox_filled: HashSet::new(),
+            mailbox_tx: None,
             requests_full_noted: false,
             declined,
             waiting_numbers: HashMap::new(),
@@ -4549,17 +4570,22 @@ impl App {
                 group,
                 purpose,
                 answer,
-            } => self.on_group_sequenced(group, purpose, answer),
+                appended,
+            } => self.on_group_sequenced(group, purpose, answer, appended),
             Internal::GroupSent {
                 group,
                 id,
                 text,
                 reply_to,
                 result,
-            } => self.on_group_sent(group, id, text, reply_to, result),
-            Internal::GroupParked { from, body, chunks } => {
-                self.on_group_parked(from, body, chunks)
-            }
+                unused,
+            } => self.on_group_sent(group, id, text, reply_to, result, unused),
+            Internal::GroupParked {
+                from,
+                body,
+                chunks,
+                mailbox,
+            } => self.on_group_parked(from, body, chunks, mailbox),
             Internal::KeyPackagesFor {
                 group,
                 user,
@@ -4661,6 +4687,11 @@ impl App {
                     None => self.system(Level::Info, format!("Connected to {relay_url}")),
                 }
                 self.deposit_key_packages();
+                // Every group mailbox is asked for afresh on a new
+                // connection; those refused before are tried again.
+                self.mailbox_watched.clear();
+                self.mailbox_retry.clear();
+                self.sync_group_watches();
                 // Reached over TLS: from now on, never without.
                 let mut config = self.store.load_config().unwrap_or_default();
                 if config.note_secure(&relay_url)
@@ -4984,6 +5015,18 @@ impl App {
             ClientEvent::PeerSucceeded { succession } => self.handle_peer_succeeded(succession),
             ClientEvent::Transparency(event) => self.handle_transparency(event),
             ClientEvent::Group { from, id, body } => self.on_group_body(from, id, body),
+            ClientEvent::GroupItems {
+                group,
+                epoch,
+                items,
+                stands,
+            } => self.on_group_items(group, epoch, items, stands),
+            ClientEvent::GroupFetchRefused {
+                group,
+                epoch,
+                code,
+                message,
+            } => self.on_group_fetch_refused(group, epoch, code, message),
             ClientEvent::Sync { device, sync } => self.on_sync(device, *sync),
             // A provisioning message is for `silver --link`; a running
             // client that gets one is not waiting for a link.
@@ -5030,6 +5073,11 @@ impl App {
     /// somebody remembers. The client remembers, and says so every time
     /// it happens, until the relay offers the feature again.
     fn on_relay_features(&mut self, relay_url: &str, features: &[String]) {
+        self.groups.set_mailbox(
+            features
+                .iter()
+                .any(|f| f == silver_protocol::wire::feature::GROUP_MAILBOX),
+        );
         let mut config = self.store.load_config().unwrap_or_default();
         let withdrawn = config.note_features(relay_url, features);
         if let Err(e) = self.store.save_config(&config) {
@@ -5051,6 +5099,9 @@ impl App {
                     "your linked devices are no longer served to your contacts, so messages stop reaching them"
                 }
                 silver_protocol::wire::feature::GROUPS => "groups stop working through it",
+                silver_protocol::wire::feature::GROUP_MAILBOX => {
+                    "group messages go to each member by envelope again, so it sees who is in each group"
+                }
                 silver_protocol::wire::feature::BLOBS => "files cannot be sent through it",
                 _ => "what it did with that feature is no longer done",
             };
@@ -7081,7 +7132,12 @@ mod tests {
         );
 
         // The relay takes it: the pane opens.
-        app.on_group_sequenced(group, Purpose::Create, Ok(SequencerAnswer::Stands(0)));
+        app.on_group_sequenced(
+            group,
+            Purpose::Create,
+            Ok(SequencerAnswer::Stands(0)),
+            false,
+        );
         assert_eq!(app.selected_group(), Some(group));
         assert!(app.group_title(&group).contains("you are an admin"));
         assert!(
@@ -7096,6 +7152,7 @@ mod tests {
             group,
             Purpose::Rename("crew".into()),
             Ok(SequencerAnswer::Stale(3)),
+            false,
         );
         assert!(!app.groups.has_staged(&group));
         assert_eq!(app.group_name(&group), "team");
@@ -7111,6 +7168,7 @@ mod tests {
             group,
             Purpose::Rename("crew".into()),
             Ok(SequencerAnswer::Stands(1)),
+            false,
         );
         assert_eq!(app.group_name(&group), "crew");
         assert_eq!(
@@ -7123,7 +7181,12 @@ mod tests {
         let other = app.groups.create("other", now_ms()).unwrap();
         app.refresh_group_list();
         assert_eq!(app.group_list.len(), 2);
-        app.on_group_sequenced(other.group, Purpose::Create, Ok(SequencerAnswer::Exists(4)));
+        app.on_group_sequenced(
+            other.group,
+            Purpose::Create,
+            Ok(SequencerAnswer::Exists(4)),
+            false,
+        );
         assert_eq!(app.group_list, vec![group]);
         assert!(app.groups.get(&other.group).is_none());
         assert_eq!(app.pane_count(), 2);
@@ -7300,7 +7363,12 @@ mod tests {
         let created = app.groups.create("team", now_ms()).unwrap();
         let group = created.group;
         app.refresh_group_list();
-        app.on_group_sequenced(group, Purpose::Create, Ok(SequencerAnswer::Stands(0)));
+        app.on_group_sequenced(
+            group,
+            Purpose::Create,
+            Ok(SequencerAnswer::Stands(0)),
+            false,
+        );
 
         // Two envelopes went out for one message; the relay took one so far.
         app.group_envelopes
@@ -7308,7 +7376,14 @@ mod tests {
         app.group_envelopes
             .insert("e2".into(), (group, "m1".into()));
         app.group_outstanding.insert("m1".into(), 2);
-        app.on_group_sent(group, Some("m1".into()), Some("hello".into()), None, Ok(()));
+        app.on_group_sent(
+            group,
+            Some("m1".into()),
+            Some("hello".into()),
+            None,
+            Ok(()),
+            Vec::new(),
+        );
         let line = app.group_line_mut(&group, "m1").unwrap();
         assert_eq!(line.direction, Direction::Sent);
         assert!(!line.delivered);
@@ -7327,6 +7402,7 @@ mod tests {
             Some("lost".into()),
             None,
             Err("gone".into()),
+            Vec::new(),
         );
         assert!(app.group_line_mut(&group, "m2").is_none());
         assert!(

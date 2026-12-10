@@ -1,5 +1,5 @@
 {
-  "description": "What surrounds MLS in a group (PROTOCOL.md section 13): the group context extension and the leaf seal-key extension as bytes, the invite link key and join proof, the sequencer token hash, and the plaintext of an application message. The MLS messages themselves follow RFC 9420 and are not fixed here.",
+  "description": "What surrounds MLS in a group (PROTOCOL.md section 13): the group context extension and the leaf seal-key extension as bytes, the invite link key and join proof, the sequencer token hash, the plaintext of an application message, and an item of the group mailbox. The MLS messages themselves follow RFC 9420 and are not fixed here; nor are the exporter outputs, which the mailbox case takes as given.",
   "cases": [
     {
       "name": "extension",
@@ -122,6 +122,28 @@
       "outputs": {
         "kind": "plaintext",
         "encoded": "{\"id\":\"0f0e0d0c-0b0a-4908-8706-050403020100\",\"sent_at_ms\":1700000000000,\"content\":{\"type\":\"text\",\"body\":\"hello, everyone\"},\"head\":{\"index\":12,\"hash\":\"g/BENDsXfcu3CIg2PbKq2edeXA3k+qRo8xb/nKLKick=\"}}"
+      }
+    },
+    {
+      "name": "mailbox_item",
+      "inputs": {
+        "kind": "mailbox",
+        "cap": "FxNSHjhQ94PZVzbLFayfXgozytj5O084E9gVLccHb+w=",
+        "key": "5XBgGKxA/k69e6V8iTiQSteXEJLcE67WzCcoIgw47Gg=",
+        "nonce": "j/DfZj3XIICykWB31JD4iUrlXABfYn+E",
+        "group": "nzOcxTaMQOTIY/1n4a58lL2467EL2Y9MPtak/kIG+ek=",
+        "epoch": 7,
+        "mls": "YW4gTUxTIFByaXZhdGVNZXNzYWdlLCBhcyBSRkMgOTQyMCBmcmFtZXMgaXQ="
+      },
+      "outputs": {
+        "kind": "mailbox",
+        "extension_type": 61444,
+        "cap_label": "silver-messenger/v1/group-mailbox",
+        "key_label": "silver-messenger/v1/group-mailbox-key",
+        "cap_hash": "fgeHGOQhOxdUZ/wGHoi89VkXwmwGtpVwb4M0iD1HjKY=",
+        "aad": "c2lsdmVyLW1lc3Nlbmdlci92MS9ncm91cC1tYWlsYm94LWl0ZW2fM5zFNoxA5Mhj/WfhrnyUvbjrsQvZj0w+1qT+Qgb56QAAAAAAAAAH",
+        "body": "eyJ2Ijo1LCJncm91cCI6Im56T2N4VGFNUU9USVkvMW40YTU4bEwyNDY3RUwyWTlNUHRhay9rSUcrZWs9Iiwia2luZCI6Im1lc3NhZ2UiLCJtbHMiOiJZVzRnVFV4VElGQnlhWFpoZEdWTlpYTnpZV2RsTENCaGN5QlNSa01nT1RReU1DQm1jbUZ0WlhNZ2FYUT0ifSAgICAgICAgICAgIA==",
+        "item": "j/DfZj3XIICykWB31JD4iUrlXABfYn+EEm0oIU0n4luNcuDme+4HQF5XHIigLj8ap994IpOANRMbksZt1rL8IJeDUZ0Y42LWY2PcEk73+2FSAGNr9DmyWvRLwZ64N96z9FbgmoC8NMg2ikYEBmglKm089p7kBPFwVavVhXV7Ju+sQWK1d/uY/8k+nibfGdMJ0/TsmY4dKCNk022ryoDKlCoXA05kg6U6WQ+0xaPZK8AdS1Wyxm0Rs7VHM/qbGXhUOJToIZwezN8="
       }
     }
   ]

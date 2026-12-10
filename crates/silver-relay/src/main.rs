@@ -174,6 +174,19 @@ struct Args {
     #[arg(long, env = "SILVER_RELAY_MAX_ADDRESS_MIB", default_value_t = Policy::default().address_mailbox_mib)]
     max_address_mib: u64,
 
+    /// Keep no group mailboxes: clients then seal every group message to
+    /// every member, and the relay sees who is in each group again.
+    #[arg(long, env = "SILVER_RELAY_NO_GROUP_MAILBOX")]
+    no_group_mailbox: bool,
+    /// Items one group mailbox holds at most, the oldest dropped to make
+    /// room; 0 for no cap. Items also go after --message-ttl-days.
+    #[arg(long, env = "SILVER_RELAY_MAX_GROUP_ITEMS", default_value_t = Policy::default().group_mailbox_items)]
+    max_group_items: u64,
+    /// Bytes one group mailbox holds at most, in MiB, the oldest items
+    /// dropped to make room; 0 for no cap.
+    #[arg(long, env = "SILVER_RELAY_MAX_GROUP_MAILBOX_MIB", default_value_t = Policy::default().group_mailbox_mib)]
+    max_group_mailbox_mib: u64,
+
     /// Serve TLS on --listen with this certificate chain (PEM); the files
     /// are re-read when they change, so a renewal needs no restart.
     #[arg(
@@ -753,6 +766,9 @@ async fn main() -> anyhow::Result<()> {
         max_addresses: args.max_addresses,
         address_mailbox_messages: args.max_address_messages,
         address_mailbox_mib: args.max_address_mib,
+        group_mailbox: !args.no_group_mailbox,
+        group_mailbox_items: args.max_group_items,
+        group_mailbox_mib: args.max_group_mailbox_mib,
         ..Policy::default()
     };
     if policy.require_bound_auth {
@@ -796,6 +812,14 @@ async fn main() -> anyhow::Result<()> {
         );
     } else {
         info!("mailbox addresses are off; mail is stored under each recipient's id");
+    }
+    if policy.group_mailbox {
+        info!(
+            "group mailboxes: {} items or {} MiB each",
+            policy.group_mailbox_items, policy.group_mailbox_mib
+        );
+    } else {
+        info!("group mailboxes are off; group messages go to each member by envelope");
     }
     let state = if args.ephemeral {
         info!("running with in-memory state; nothing is persisted");

@@ -196,7 +196,19 @@ Can:
   second, so the recipient set, repeated over time, is the group's
   membership minus the sender, and the burst size is its size. Cover
   traffic does not apply to groups; Tor hides the sender's address and
-  nothing else about the burst.
+  nothing else about the burst. Members whose clients read the group
+  mailbox (protocol section 13.11) are not sent envelopes: a message to
+  them is one item, so the relay's database no longer holds the
+  recipient set. In a group where some clients are older, those members
+  still get envelopes, and the relay sees them as before.
+- See a group mailbox's traffic: how many items a group holds, their
+  sizes (in 160-byte steps), the epoch each was filed under and when,
+  and which connections post to and read each group, from which network
+  addresses. Both go on the anonymous connection, which hides who is
+  reading and not where from, so without Tor the readers' addresses,
+  each fetching every item as it arrives, approximate the membership by
+  address, and their number its size. It holds a hash of each epoch's
+  capability, which opens nothing it could not already open.
 - See who fetched whose key package: `key_package` goes on the
   authenticated connection, so the relay learns that A is about to add B
   to some group, as it learns that A looked B up before their first
@@ -492,6 +504,17 @@ In a group:
   relay sequencer's word, given twice, or a commit a member signed that
   will not apply. An invitation never goes out of sync, and a Welcome
   takes a known group's place only from an admin that group last had.
+- The group mailbox adds no way in. An item is sealed under a key from
+  the MLS exporter that the relay never sees, bound to its group and
+  epoch, and carries an MLS message that is authenticated as before;
+  posting and reading take the epoch's capability, which only its
+  members compute. A hostile relay can withhold, drop or reorder items,
+  as it can envelopes: a reader takes commits only in epoch order, so
+  reordering stalls it, and losing a commit ends, as it does by
+  envelope, in a rejoin. A member removed at epoch `e` can post under
+  `e` for as long as the others still read it (three epochs), as it
+  could seal envelopes to them, and is shown nothing filed under the
+  epochs after its removal.
 - An invite link works only with the admin device that made it: its key
   comes from a secret that device keeps to itself, not from anything the
   group shares, so neither a member nor a member removed later can make

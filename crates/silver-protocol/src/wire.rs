@@ -71,6 +71,28 @@ pub mod feature {
     /// (`docs/PROTOCOL.md` section 7.6). Without it, clients send to
     /// device ids only.
     pub const ADDRESSES: &str = "addresses";
+    /// The relay keeps one mailbox per group (`GroupPost`, `GroupFetch`,
+    /// and the `mailbox` and `data` fields of the sequencer frames),
+    /// opened per epoch by a capability only members can compute
+    /// (`docs/PROTOCOL.md` section 13.11). Without it, clients seal every
+    /// group message to every member, as before.
+    pub const GROUP_MAILBOX: &str = "group_mailbox";
+}
+
+/// Most items one `GroupItems` frame carries, and most bytes of item data;
+/// an item larger than that goes alone.
+pub const MAX_ITEMS_PER_FRAME: usize = 64;
+pub const MAX_ITEM_BYTES_PER_FRAME: usize = 64 * 1024;
+
+/// One item of a group mailbox, as the relay hands it out: where it sits
+/// in the mailbox, the epoch it was posted under, and the sealed bytes
+/// ([`crate::group::seal_item`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupItem {
+    pub seq: u64,
+    pub epoch: u64,
+    #[serde(with = "b64")]
+    pub data: Vec<u8>,
 }
 
 /// Most addresses one `Subscribe` frame may name; a client with more
@@ -205,6 +227,15 @@ pub enum ClientFrame {
         epoch: u64,
         #[serde(with = "b64_array")]
         next: [u8; 32],
+        /// On a relay advertising [`feature::GROUP_MAILBOX`]: the hash of
+        /// the mailbox capability of `epoch`, kept when the entry stands at
+        /// exactly `epoch` and `next` and holds none for it yet.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::encoding::b64_array_opt"
+        )]
+        mailbox: Option<[u8; 32]>,
     },
     /// Move `group` from `epoch` to `epoch + 1`: `token` must hash to what
     /// the entry holds, and `next` is the hash of the token for the epoch
@@ -217,6 +248,48 @@ pub enum ClientFrame {
         token: [u8; 32],
         #[serde(with = "b64_array")]
         next: [u8; 32],
+        /// On a relay advertising [`feature::GROUP_MAILBOX`]: the hash of
+        /// the mailbox capability of `epoch + 1`, kept with the new epoch.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::encoding::b64_array_opt"
+        )]
+        mailbox: Option<[u8; 32]>,
+        /// The commit as a sealed item, appended to the group mailbox
+        /// under `epoch` in the same step that moves the entry, so every
+        /// reader finds the commits in epoch order.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::encoding::b64_opt"
+        )]
+        data: Option<Vec<u8>>,
+    },
+    /// Append a sealed item to `group`'s mailbox under `epoch`, shown with
+    /// that epoch's capability. `id` is the client's, 1 to 64 printable
+    /// ASCII characters, echoed in the answer. On any connection, on
+    /// relays advertising [`feature::GROUP_MAILBOX`].
+    GroupPost {
+        group: GroupId,
+        epoch: u64,
+        #[serde(with = "b64_array")]
+        cap: [u8; 32],
+        id: String,
+        #[serde(with = "b64")]
+        data: Vec<u8>,
+    },
+    /// Read `group`'s mailbox as a member of `epoch`, from after item
+    /// `since`: answered with `GroupItems`, and then sent what arrives on
+    /// this connection as it arrives, until another `GroupFetch` for the
+    /// group replaces this one. On any connection, on relays advertising
+    /// [`feature::GROUP_MAILBOX`].
+    GroupFetch {
+        group: GroupId,
+        epoch: u64,
+        #[serde(with = "b64_array")]
+        cap: [u8; 32],
+        since: u64,
     },
     /// Register the mailbox address `addr`, read only by whoever holds the
     /// secret half of the fetch key `key` (section 7.6). Anonymous
@@ -394,10 +467,14 @@ pub enum ServerFrame {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         last_resort: bool,
     },
-    /// The sequencer entry for `group` now stands at `epoch`.
+    /// The sequencer entry for `group` now stands at `epoch`. `seq` is
+    /// where the commit's item went in the group mailbox, when the
+    /// `GroupCommit` carried one and it was appended.
     GroupState {
         group: GroupId,
         epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
     },
     /// A `GroupCreate` or `GroupCommit` was refused; on `stale`, `epoch` is
     /// where the entry stands.
@@ -423,6 +500,45 @@ pub enum ServerFrame {
     /// was refused: how many of its addresses this connection now reads.
     Subscribed {
         count: u32,
+    },
+    /// The `GroupPost` named `id` is in the mailbox at `seq`.
+    GroupPosted {
+        group: GroupId,
+        id: String,
+        seq: u64,
+    },
+    /// The `GroupPost` named `id` was refused: `not_found` (no entry, or
+    /// no capability held for that epoch), `forbidden` (the capability
+    /// does not match), `stale` (the epoch is not one a post is taken
+    /// for; `epoch` is where the entry stands), `too_large`,
+    /// `storage_full`, `rate_limited`, `malformed`.
+    GroupPostRejected {
+        group: GroupId,
+        id: String,
+        code: ErrorCode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+        message: String,
+    },
+    /// Items of `group`'s mailbox for the reader of `epoch` that asked
+    /// with `GroupFetch`, in mailbox order: the answer to it (possibly
+    /// empty), and then what arrives. `stands` is the epoch the
+    /// sequencer entry stands at. Items from an epoch later than `epoch`
+    /// are held back, and so is everything after the first of them,
+    /// until the reader asks again as a member of a later epoch.
+    GroupItems {
+        group: GroupId,
+        epoch: u64,
+        items: Vec<GroupItem>,
+        stands: u64,
+    },
+    /// The `GroupFetch` for `epoch` was refused: `not_found` (no entry, or
+    /// no capability held for that epoch), `forbidden`, `rate_limited`.
+    GroupFetchRejected {
+        group: GroupId,
+        epoch: u64,
+        code: ErrorCode,
+        message: String,
     },
     Pong,
     Error {
@@ -669,12 +785,42 @@ mod tests {
                 group,
                 epoch: 0,
                 next: [2; 32],
+                mailbox: None,
+            },
+            ClientFrame::GroupCreate {
+                group,
+                epoch: 0,
+                next: [2; 32],
+                mailbox: Some([6; 32]),
             },
             ClientFrame::GroupCommit {
                 group,
                 epoch: 7,
                 token: [4; 32],
                 next: [5; 32],
+                mailbox: None,
+                data: None,
+            },
+            ClientFrame::GroupCommit {
+                group,
+                epoch: 7,
+                token: [4; 32],
+                next: [5; 32],
+                mailbox: Some([6; 32]),
+                data: Some(vec![8; 100]),
+            },
+            ClientFrame::GroupPost {
+                group,
+                epoch: 7,
+                cap: [6; 32],
+                id: "p1".into(),
+                data: vec![1; 200],
+            },
+            ClientFrame::GroupFetch {
+                group,
+                epoch: 7,
+                cap: [6; 32],
+                since: 12,
             },
         ] {
             let json = frame.encode();
@@ -701,7 +847,16 @@ mod tests {
                 package: None,
                 last_resort: false,
             },
-            ServerFrame::GroupState { group, epoch: 8 },
+            ServerFrame::GroupState {
+                group,
+                epoch: 8,
+                seq: None,
+            },
+            ServerFrame::GroupState {
+                group,
+                epoch: 8,
+                seq: Some(40),
+            },
             ServerFrame::GroupRejected {
                 group,
                 code: ErrorCode::Stale,
@@ -711,6 +866,34 @@ mod tests {
                 group,
                 code: ErrorCode::NotFound,
                 epoch: None,
+            },
+            ServerFrame::GroupPosted {
+                group,
+                id: "p1".into(),
+                seq: 41,
+            },
+            ServerFrame::GroupPostRejected {
+                group,
+                id: "p1".into(),
+                code: ErrorCode::Stale,
+                epoch: Some(12),
+                message: "old".into(),
+            },
+            ServerFrame::GroupItems {
+                group,
+                epoch: 8,
+                items: vec![GroupItem {
+                    seq: 41,
+                    epoch: 8,
+                    data: vec![3; 64],
+                }],
+                stands: 9,
+            },
+            ServerFrame::GroupFetchRejected {
+                group,
+                epoch: 8,
+                code: ErrorCode::Forbidden,
+                message: "no".into(),
             },
         ] {
             let json = frame.encode();
@@ -723,6 +906,39 @@ mod tests {
         }
         .encode();
         assert!(rejected.contains("\"code\":\"stale\""));
+    }
+
+    /// The sequencer frames gained optional fields in 1.1.0: what a 1.0
+    /// client writes still reads, and what a 1.1 relay answers to it is
+    /// what a 1.0 client reads (docs/PROTOCOL.md section 15.1).
+    #[test]
+    fn the_sequencer_frames_read_as_they_did_without_the_mailbox() {
+        let group = GroupId([3; 32]);
+        let old = ClientFrame::GroupCommit {
+            group,
+            epoch: 7,
+            token: [4; 32],
+            next: [5; 32],
+            mailbox: None,
+            data: None,
+        }
+        .encode();
+        assert!(!old.contains("mailbox") && !old.contains("data"), "{old}");
+        let state = ServerFrame::GroupState {
+            group,
+            epoch: 8,
+            seq: None,
+        }
+        .encode();
+        assert!(!state.contains("seq"), "{state}");
+        let create = ClientFrame::GroupCreate {
+            group,
+            epoch: 0,
+            next: [2; 32],
+            mailbox: None,
+        }
+        .encode();
+        assert!(!create.contains("mailbox"), "{create}");
     }
 
     #[test]

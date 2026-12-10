@@ -330,6 +330,18 @@ pub struct Policy {
     pub address_mailbox_mib: u64,
     /// Addresses one connection may read at once.
     pub subscriptions_per_connection: u32,
+    /// Keep one mailbox per group (`docs/PROTOCOL.md` section 13.11). Off,
+    /// the relay stops advertising it and refuses its frames, and clients
+    /// seal every group message to every member as before.
+    pub group_mailbox: bool,
+    /// Items one group mailbox holds at most, the oldest dropped to make
+    /// room; 0 for no cap.
+    pub group_mailbox_items: u64,
+    /// Bytes one group mailbox holds at most, in MiB, the oldest items
+    /// dropped to make room; 0 for no cap.
+    pub group_mailbox_mib: u64,
+    /// Group mailboxes one connection may read at once.
+    pub group_reads_per_connection: u32,
 }
 
 impl Default for Policy {
@@ -360,6 +372,10 @@ impl Default for Policy {
             address_mailbox_messages: 500,
             address_mailbox_mib: 8,
             subscriptions_per_connection: 2000,
+            group_mailbox: true,
+            group_mailbox_items: 10_000,
+            group_mailbox_mib: 64,
+            group_reads_per_connection: 1024,
         }
     }
 }
@@ -376,6 +392,15 @@ impl Policy {
         Limits {
             max_messages: self.address_mailbox_messages,
             max_bytes: self.address_mailbox_mib.saturating_mul(1024 * 1024),
+            max_total_bytes: limits.max_total_bytes,
+        }
+    }
+
+    /// The cap on one group's mailbox, with the relay's total.
+    fn group_limits(&self, limits: Limits) -> Limits {
+        Limits {
+            max_messages: self.group_mailbox_items,
+            max_bytes: self.group_mailbox_mib.saturating_mul(1024 * 1024),
             max_total_bytes: limits.max_total_bytes,
         }
     }
@@ -606,10 +631,14 @@ struct Conn {
     /// The key has a bundle here: it published one on this connection, or
     /// had one when it was last asked.
     registered: bool,
+    /// The group mailboxes this connection reads.
+    group_reader: Arc<GroupReader>,
+    /// `GroupFetch` frames, at a burst and then a few a second.
+    group_fetches: Bucket,
 }
 
 impl Conn {
-    fn new(state: &Arc<RelayState>, addr: IpAddr) -> Self {
+    fn new(state: &Arc<RelayState>, addr: IpAddr, id: u64) -> Self {
         Self {
             addr,
             budget: state.lease_budget(addr),
@@ -617,6 +646,8 @@ impl Conn {
             key_packages: false,
             devices: false,
             registered: false,
+            group_reader: GroupReader::new(id),
+            group_fetches: Bucket::new(GROUP_FETCH_BURST, GROUP_FETCHES_PER_SECOND),
         }
     }
 
@@ -675,6 +706,8 @@ struct Counters {
     group_commits: AtomicU64,
     group_rejections: AtomicU64,
     refused_mailbox_addresses: AtomicU64,
+    group_posts: AtomicU64,
+    refused_group_posts: AtomicU64,
 }
 
 /// A copy of the counters plus what is open right now.
@@ -698,6 +731,12 @@ pub struct CounterSnapshot {
     /// Mailbox addresses refused for the creation rate or the cap.
     #[serde(default)]
     pub refused_mailbox_addresses: u64,
+    /// Items posted to group mailboxes, commits included, and posts
+    /// refused.
+    #[serde(default)]
+    pub group_posts: u64,
+    #[serde(default)]
+    pub refused_group_posts: u64,
 }
 
 /// What one sweep of the expiry loop deleted.
@@ -712,6 +751,9 @@ pub struct Expired {
     /// Group sequencer entries retired for sitting still, and headstones
     /// dropped after their grace period.
     pub groups: GroupSweep,
+    /// Group mailbox items past the message lifetime, or left by a group
+    /// whose sequencer entry is gone.
+    pub group_items: usize,
 }
 
 /// Holds one connection's place in the counts; dropping it gives the
@@ -740,6 +782,8 @@ pub struct RelayState {
     online: Mutex<HashMap<UserId, Session>>,
     /// Who reads which mailbox address now (section 7.6).
     readers: Mutex<Readers>,
+    /// Which connections read which group mailbox now (section 13.11).
+    group_readers: Mutex<HashMap<silver_protocol::GroupId, HashMap<u64, Arc<GroupReader>>>>,
     addresses: Mutex<HashMap<IpAddr, AddressState>>,
     /// How many one-time prekeys each user has had handed out lately.
     handouts: Mutex<HashMap<UserId, Bucket>>,
@@ -813,6 +857,61 @@ struct Reader {
     /// Addresses with mail that did not fit in the window, served as
     /// acknowledgements make room.
     waiting: VecDeque<UserId>,
+}
+
+/// `GroupFetch` frames one connection may send at once, and then a second:
+/// a client asks once for every group it is in when it connects, and again
+/// for a group whenever its epoch moves.
+const GROUP_FETCH_BURST: f64 = 256.0;
+const GROUP_FETCHES_PER_SECOND: f64 = 4.0;
+/// Pages of one group's mailbox written in one go before the others a
+/// connection reads get their turn.
+const GROUP_PAGES_PER_TURN: usize = 8;
+
+/// The group mailboxes one connection reads (`docs/PROTOCOL.md` section
+/// 13.11), and how far each has been sent. The registry holds it under
+/// every group it reads, and marks a group pending when an item arrives
+/// there; the connection's own task wakes, reads what is new from the
+/// store and writes it, so a reader that does not keep up holds back only
+/// its own socket.
+struct GroupReader {
+    id: u64,
+    state: Mutex<GroupReading>,
+    wake: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct GroupReading {
+    /// What each group is read as: the reader's epoch, and the last
+    /// position sent or passed over.
+    watches: HashMap<silver_protocol::GroupId, GroupWatch>,
+    /// Groups with something new to look at.
+    pending: HashSet<silver_protocol::GroupId>,
+}
+
+#[derive(Clone, Copy)]
+struct GroupWatch {
+    epoch: u64,
+    through: u64,
+}
+
+impl GroupReader {
+    fn new(id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            state: Mutex::new(GroupReading::default()),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GroupReading> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mark(&self, group: silver_protocol::GroupId) {
+        self.lock().pending.insert(group);
+        self.wake.notify_one();
+    }
 }
 
 enum Outbound {
@@ -900,6 +999,7 @@ impl RelayState {
             policy,
             online: Mutex::new(HashMap::new()),
             readers: Mutex::new(Readers::default()),
+            group_readers: Mutex::new(HashMap::new()),
             addresses: Mutex::new(HashMap::new()),
             handouts: Mutex::new(HashMap::new()),
             log_entries: Mutex::new(HashMap::new()),
@@ -1126,6 +1226,8 @@ impl RelayState {
                 .counters
                 .refused_mailbox_addresses
                 .load(Ordering::Relaxed),
+            group_posts: self.counters.group_posts.load(Ordering::Relaxed),
+            refused_group_posts: self.counters.refused_group_posts.load(Ordering::Relaxed),
         }
     }
 
@@ -1380,6 +1482,9 @@ impl RelayState {
         if self.policy.addresses() {
             features.push(feature::ADDRESSES.to_owned());
         }
+        if self.policy.group_mailbox {
+            features.push(feature::GROUP_MAILBOX.to_owned());
+        }
         features
     }
 
@@ -1504,23 +1609,28 @@ impl RelayState {
     }
 
     /// Create a group's sequencer entry; on any kind of connection, against
-    /// its `send` budget and the address's registration budget.
+    /// its `send` budget and, when it makes a new entry, the address's
+    /// registration budget. `mailbox` is kept as the epoch's capability
+    /// hash when the relay keeps group mailboxes (section 13.11).
     fn group_create(
         &self,
         group: silver_protocol::GroupId,
         epoch: u64,
         next: [u8; 32],
+        mailbox: Option<[u8; 32]>,
         sends: &mut Bucket,
         addr: IpAddr,
     ) -> ServerFrame {
         let refuse =
             |code: ErrorCode, epoch: Option<u64>| ServerFrame::GroupRejected { group, code, epoch };
-        if !sends.try_take() || !self.registration_allowed(addr) {
+        // The cap is on new entries; an existing one is still answered, so
+        // a member re-creating a group after a restore gets its answer, and
+        // one filling in a mailbox capability is not charged a
+        // registration for a group that exists.
+        let exists = self.store.group_epoch(&group).unwrap_or(None).is_some();
+        if !sends.try_take() || (!exists && !self.registration_allowed(addr)) {
             return refuse(ErrorCode::RateLimited, None);
         }
-        // The cap is on new entries; an existing one is still answered, so
-        // a member re-creating a group after a restore gets its answer.
-        let exists = self.store.group_epoch(&group).unwrap_or(None).is_some();
         if !exists
             && self.policy.max_groups > 0
             // Counted without reading every entry, and failing closed: an
@@ -1529,10 +1639,18 @@ impl RelayState {
         {
             return refuse(ErrorCode::Forbidden, None);
         }
-        match self.store.group_create(&group, epoch, next, now_ms()) {
+        let mailbox = mailbox.filter(|_| self.policy.group_mailbox);
+        match self
+            .store
+            .group_create(&group, epoch, next, mailbox, now_ms())
+        {
             Ok(Sequenced::Stands(epoch)) => {
                 debug!(group = %self.group_label(&group), epoch, "group sequencer entry created");
-                ServerFrame::GroupState { group, epoch }
+                ServerFrame::GroupState {
+                    group,
+                    epoch,
+                    seq: None,
+                }
             }
             Ok(Sequenced::Exists(epoch)) => refuse(ErrorCode::Exists, Some(epoch)),
             Ok(other) => {
@@ -1547,13 +1665,19 @@ impl RelayState {
     }
 
     /// Move a group's sequencer entry on; on any kind of connection,
-    /// against its `send` budget.
+    /// against its `send` budget. With the group mailbox (section 13.11)
+    /// the new epoch's capability hash is kept and the commit's item
+    /// appended in the same step; a relay that keeps no group mailboxes
+    /// ignores both, as one from before them would.
+    #[allow(clippy::too_many_arguments)]
     fn group_commit(
         &self,
         group: silver_protocol::GroupId,
         epoch: u64,
         token: [u8; 32],
         next: [u8; 32],
+        mailbox: Option<[u8; 32]>,
+        data: Option<Vec<u8>>,
         sends: &mut Bucket,
     ) -> ServerFrame {
         let refuse =
@@ -1561,16 +1685,37 @@ impl RelayState {
         if !sends.try_take() {
             return refuse(ErrorCode::RateLimited, None);
         }
-        let outcome = self
-            .store
-            .group_commit(&group, epoch, &token, next, now_ms());
+        let (mailbox, data) = if self.policy.group_mailbox {
+            (mailbox, data)
+        } else {
+            (None, None)
+        };
+        if let Some(data) = &data
+            && !item_size_ok(data)
+        {
+            return refuse(ErrorCode::TooLarge, None);
+        }
+        let limits = self.policy.group_limits(self.limits);
+        let outcome = self.store.group_commit_with(
+            &group,
+            epoch,
+            &token,
+            next,
+            mailbox,
+            data.as_deref().map(|d| (d, limits)),
+            now_ms(),
+        );
         match outcome {
-            Ok(Sequenced::Stands(epoch)) => {
+            Ok((Sequenced::Stands(epoch), seq)) => {
                 self.counters.group_commits.fetch_add(1, Ordering::Relaxed);
                 debug!(group = %self.group_label(&group), epoch, "group moved on");
-                ServerFrame::GroupState { group, epoch }
+                if seq.is_some() {
+                    self.counters.group_posts.fetch_add(1, Ordering::Relaxed);
+                    self.wake_group_readers(&group);
+                }
+                ServerFrame::GroupState { group, epoch, seq }
             }
-            Ok(rejected) => {
+            Ok((rejected, _)) => {
                 self.counters
                     .group_rejections
                     .fetch_add(1, Ordering::Relaxed);
@@ -1588,6 +1733,283 @@ impl RelayState {
                 refuse(ErrorCode::Internal, None)
             }
         }
+    }
+
+    /// Append an item to a group's mailbox; on any kind of connection,
+    /// against its `send` budget (section 13.11).
+    #[allow(clippy::too_many_arguments)]
+    fn group_post(
+        &self,
+        group: silver_protocol::GroupId,
+        epoch: u64,
+        cap: [u8; 32],
+        id: String,
+        data: Vec<u8>,
+        sends: &mut Bucket,
+    ) -> ServerFrame {
+        let refuse = |code: ErrorCode, epoch: Option<u64>, message: &str| {
+            self.counters
+                .refused_group_posts
+                .fetch_add(1, Ordering::Relaxed);
+            ServerFrame::GroupPostRejected {
+                group,
+                id: id.clone(),
+                code,
+                epoch,
+                message: message.to_owned(),
+            }
+        };
+        // The id is echoed back, so it is held to what a message id may be
+        // before anything else looks at the frame.
+        if !silver_protocol::envelope::is_valid_message_id(&id) {
+            return ServerFrame::error(
+                ErrorCode::Malformed,
+                "a post id must be 1 to 64 printable ASCII characters",
+            );
+        }
+        if !self.policy.group_mailbox {
+            return refuse(
+                ErrorCode::Forbidden,
+                None,
+                "this relay keeps no group mailboxes",
+            );
+        }
+        if !sends.try_take() {
+            return refuse(ErrorCode::RateLimited, None, "too many posts; slow down");
+        }
+        if !item_size_ok(&data) {
+            return refuse(ErrorCode::TooLarge, None, "an item is at most one body");
+        }
+        let limits = self.policy.group_limits(self.limits);
+        match self
+            .store
+            .group_post(&group, epoch, &cap, &data, now_ms(), limits)
+        {
+            Ok(store::Posted::Stored(seq)) => {
+                self.counters.group_posts.fetch_add(1, Ordering::Relaxed);
+                self.wake_group_readers(&group);
+                ServerFrame::GroupPosted { group, id, seq }
+            }
+            Ok(store::Posted::NoEntry) => {
+                refuse(ErrorCode::NotFound, None, "no such group on this relay")
+            }
+            Ok(store::Posted::NoCap) => refuse(
+                ErrorCode::NotFound,
+                None,
+                "no mailbox capability is held for that epoch",
+            ),
+            Ok(store::Posted::Forbidden) => refuse(
+                ErrorCode::Forbidden,
+                None,
+                "that is not the epoch's capability",
+            ),
+            Ok(store::Posted::Stale(stands)) => refuse(
+                ErrorCode::Stale,
+                Some(stands),
+                "posts are taken for the current epoch and the three before it",
+            ),
+            Ok(store::Posted::StorageFull) => {
+                refuse(ErrorCode::StorageFull, None, "the relay is out of room")
+            }
+            Err(e) => {
+                error!("posting to a group mailbox: {e:#}");
+                refuse(ErrorCode::Internal, None, "storage error")
+            }
+        }
+    }
+
+    /// Start `reader` reading a group's mailbox as a member of `epoch`
+    /// from after `since`, replacing what it read the group as before:
+    /// the answer, which is the first page (empty when there is nothing
+    /// yet). The rest follows as [`RelayState::push_group_items`] finds it.
+    fn group_fetch(
+        &self,
+        reader: &Arc<GroupReader>,
+        group: silver_protocol::GroupId,
+        epoch: u64,
+        cap: [u8; 32],
+        since: u64,
+        fetches: &mut Bucket,
+    ) -> Vec<ServerFrame> {
+        let refuse = |code: ErrorCode, message: &str| {
+            vec![ServerFrame::GroupFetchRejected {
+                group,
+                epoch,
+                code,
+                message: message.to_owned(),
+            }]
+        };
+        if !self.policy.group_mailbox {
+            return refuse(ErrorCode::Forbidden, "this relay keeps no group mailboxes");
+        }
+        if !fetches.try_take() {
+            return refuse(ErrorCode::RateLimited, "too many fetches; slow down");
+        }
+        match self.store.group_cap_check(&group, epoch, &cap) {
+            Ok(store::CapCheck::Opens(_)) => {}
+            Ok(store::CapCheck::NoEntry) => {
+                return refuse(ErrorCode::NotFound, "no such group on this relay");
+            }
+            Ok(store::CapCheck::NoCap) => {
+                return refuse(
+                    ErrorCode::NotFound,
+                    "no mailbox capability is held for that epoch",
+                );
+            }
+            Ok(store::CapCheck::Forbidden) => {
+                return refuse(ErrorCode::Forbidden, "that is not the epoch's capability");
+            }
+            Err(e) => {
+                error!("checking a group capability: {e:#}");
+                return refuse(ErrorCode::Internal, "storage error");
+            }
+        }
+        {
+            let mut reading = reader.lock();
+            if !reading.watches.contains_key(&group)
+                && reading.watches.len() >= self.policy.group_reads_per_connection as usize
+            {
+                return refuse(
+                    ErrorCode::RateLimited,
+                    "this connection reads as many group mailboxes as it may",
+                );
+            }
+            reading.watches.insert(
+                group,
+                GroupWatch {
+                    epoch,
+                    through: since,
+                },
+            );
+            reading.pending.remove(&group);
+        }
+        self.group_readers()
+            .entry(group)
+            .or_default()
+            .insert(reader.id, reader.clone());
+        let (frame, more) = self.group_page(reader, group, true);
+        if more {
+            reader.mark(group);
+        }
+        frame.into_iter().collect()
+    }
+
+    fn group_readers(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<silver_protocol::GroupId, HashMap<u64, Arc<GroupReader>>>>
+    {
+        self.group_readers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Something arrived in `group`'s mailbox: every connection reading it
+    /// looks.
+    fn wake_group_readers(&self, group: &silver_protocol::GroupId) {
+        let readers: Vec<Arc<GroupReader>> = self
+            .group_readers()
+            .get(group)
+            .map(|r| r.values().cloned().collect())
+            .unwrap_or_default();
+        for reader in readers {
+            reader.mark(*group);
+        }
+    }
+
+    /// The next page of `group` for `reader`, and whether there is more
+    /// after it. `answer` says the page answers a fetch, which is written
+    /// even when empty; a page pushed later carries at least one item.
+    fn group_page(
+        &self,
+        reader: &GroupReader,
+        group: silver_protocol::GroupId,
+        answer: bool,
+    ) -> (Option<ServerFrame>, bool) {
+        let Some(watch) = reader.lock().watches.get(&group).copied() else {
+            return (None, false);
+        };
+        let page = match self.store.group_items(
+            &group,
+            watch.epoch,
+            watch.through,
+            silver_protocol::wire::MAX_ITEMS_PER_FRAME,
+            silver_protocol::wire::MAX_ITEM_BYTES_PER_FRAME,
+        ) {
+            Ok(page) => page,
+            Err(e) => {
+                error!("reading a group mailbox: {e:#}");
+                return (None, false);
+            }
+        };
+        if let Some(through) = page.through {
+            let mut reading = reader.lock();
+            // Only if nothing replaced the watch meanwhile.
+            if let Some(current) = reading.watches.get_mut(&group)
+                && current.epoch == watch.epoch
+                && current.through == watch.through
+            {
+                current.through = through;
+            } else {
+                return (None, false);
+            }
+        }
+        if page.items.is_empty() && !answer {
+            return (None, false);
+        }
+        let stands = self.store.group_epoch(&group).ok().flatten().unwrap_or(0);
+        let frame = ServerFrame::GroupItems {
+            group,
+            epoch: watch.epoch,
+            items: page
+                .items
+                .into_iter()
+                .map(|(seq, epoch, data)| silver_protocol::wire::GroupItem { seq, epoch, data })
+                .collect(),
+            stands,
+        };
+        (Some(frame), page.full)
+    }
+
+    /// The pages `reader` has waiting, a few per group in turn; groups
+    /// with more left are marked again, so the caller comes back after
+    /// writing these.
+    fn push_group_items(&self, reader: &GroupReader) -> Vec<ServerFrame> {
+        let pending: Vec<silver_protocol::GroupId> = reader.lock().pending.drain().collect();
+        let mut frames = Vec::new();
+        for group in pending {
+            let mut more = false;
+            for _ in 0..GROUP_PAGES_PER_TURN {
+                let (frame, next) = self.group_page(reader, group, false);
+                frames.extend(frame);
+                more = next;
+                if !next {
+                    break;
+                }
+            }
+            if more {
+                reader.mark(group);
+            }
+        }
+        frames
+    }
+
+    /// The connection `reader` ended: it reads nothing more.
+    fn drop_group_reader(&self, reader: &GroupReader) {
+        let groups: Vec<silver_protocol::GroupId> =
+            reader.lock().watches.drain().map(|(g, _)| g).collect();
+        let mut registry = self.group_readers();
+        for group in groups {
+            if let Some(readers) = registry.get_mut(&group) {
+                readers.remove(&reader.id);
+                if readers.is_empty() {
+                    registry.remove(&group);
+                }
+            }
+        }
+    }
+
+    /// How many group mailboxes are read right now, over all connections;
+    /// for the metrics.
+    pub fn group_mailboxes_read(&self) -> usize {
+        self.group_readers().len()
     }
 
     /// Store a self-signed revocation for its identity: the identity is
@@ -1991,12 +2413,17 @@ impl RelayState {
                 error!("expiring group entries: {e:#}");
                 GroupSweep::default()
             });
+        let group_items = self.store.expire_group_items(cutoff).unwrap_or_else(|e| {
+            error!("expiring group mailbox items: {e:#}");
+            0
+        });
         Expired {
             messages,
             addresses,
             blobs,
             key_packages,
             groups,
+            group_items,
         }
     }
 
@@ -2979,6 +3406,13 @@ impl RelayState {
     }
 }
 
+/// Whether `data` is the size an item of a group mailbox can be: a nonce,
+/// a padded body of at least one step and at most the body cap, and a tag.
+fn item_size_ok(data: &[u8]) -> bool {
+    use silver_protocol::group::{ITEM_NONCE_BYTES, MAX_ITEM_BYTES};
+    data.len() > ITEM_NONCE_BYTES + 16 && data.len() <= MAX_ITEM_BYTES
+}
+
 fn blob_rejected(blob: &str, code: ErrorCode, message: &str) -> ServerFrame {
     ServerFrame::BlobRejected {
         blob: blob.to_owned(),
@@ -2994,9 +3428,10 @@ pub async fn expire_periodically(state: Arc<RelayState>, ttl: Duration, every: D
         let expired = state.expire(ttl);
         if expired != Expired::default() {
             info!(
-                "expired {} unacknowledged envelopes, {} mailbox addresses unused and {} files older than {ttl:?} and {} key packages past their lifetime; retired {} group entries idle for {GROUP_IDLE_TTL:?} and dropped {} retired for {GROUP_HEADSTONE_TTL:?}",
+                "expired {} unacknowledged envelopes, {} mailbox addresses unused, {} group mailbox items and {} files older than {ttl:?} and {} key packages past their lifetime; retired {} group entries idle for {GROUP_IDLE_TTL:?} and dropped {} retired for {GROUP_HEADSTONE_TTL:?}",
                 expired.messages,
                 expired.addresses,
+                expired.group_items,
                 expired.blobs,
                 expired.key_packages,
                 expired.groups.retired,
@@ -3381,6 +3816,8 @@ async fn handle_socket(
             | ClientFrame::BlobGet { .. }
             | ClientFrame::GroupCreate { .. }
             | ClientFrame::GroupCommit { .. }
+            | ClientFrame::GroupPost { .. }
+            | ClientFrame::GroupFetch { .. }
             | ClientFrame::AddrCreate { .. }
             | ClientFrame::Subscribe { .. }
             | ClientFrame::AddrDelete { .. }),
@@ -3408,10 +3845,11 @@ async fn handle_socket(
     };
 
     let (tx, mut rx) = mpsc::channel(OUTBOUND_QUEUE);
-    let mut conn = Conn::new(&state, addr);
     // The sender goes to the registry and is not kept here: the queue
     // ending is how this task learns its session was replaced or evicted.
     let session_id = state.register(user, tx);
+    let mut conn = Conn::new(&state, addr, session_id);
+    let group_reader = conn.group_reader.clone();
     let who = state.who(&user);
     info!(%who, session_id, "client authenticated");
     let auth_ok = ServerFrame::AuthOk {
@@ -3425,8 +3863,16 @@ async fn handle_socket(
     }
 
     // --- main loop --------------------------------------------------------
-    loop {
+    'session: loop {
         tokio::select! {
+            () = group_reader.wake.notified() => {
+                for frame in state.push_group_items(&group_reader) {
+                    if let Err(e) = write(&mut sink, &frame, &state).await {
+                        debug!(%who, session_id, "write failed ({e}); closing");
+                        break 'session;
+                    }
+                }
+            }
             outbound = rx.recv() => match outbound {
                 Some(Outbound::Frame(frame)) => {
                     if let Err(e) = write(&mut sink, &frame, &state).await {
@@ -3437,6 +3883,7 @@ async fn handle_socket(
                 Some(Outbound::Close(why)) => {
                     debug!(%who, session_id, "closing: {why}");
                     let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await;
+                    state.drop_group_reader(&group_reader);
                     return; // whoever sent this owns the registry entry now
                 }
                 // The registry let go of this session: it was replaced by
@@ -3470,6 +3917,7 @@ async fn handle_socket(
         }
     }
 
+    state.drop_group_reader(&group_reader);
     state.unregister(&user, session_id);
     info!(%who, session_id, "client disconnected");
 }
@@ -3506,12 +3954,22 @@ async fn anonymous_session(
     // Subscribing verifies a signature per address; a burst of a few
     // frames lets a client with many addresses name them all at once.
     let mut subscribes = Bucket::new(SUBSCRIBE_BURST, 1.0);
+    let group_reader = GroupReader::new(reader);
+    let mut group_fetches = Bucket::new(GROUP_FETCH_BURST, GROUP_FETCHES_PER_SECOND);
     let mut next = Some(first);
-    loop {
+    'session: loop {
         let frame = match next.take() {
             Some(frame) => frame,
             None => {
                 tokio::select! {
+                    () = group_reader.wake.notified() => {
+                        for frame in state.push_group_items(&group_reader) {
+                            if write(&mut sink, &frame, state).await.is_err() {
+                                break 'session;
+                            }
+                        }
+                        continue;
+                    }
                     outbound = rx.recv() => {
                         match outbound {
                             Some(Outbound::Frame(frame)) => {
@@ -3565,15 +4023,33 @@ async fn anonymous_session(
                 }
                 continue;
             }
-            ClientFrame::GroupCreate { group, epoch, next } => {
-                vec![state.group_create(group, epoch, next, bucket, addr)]
-            }
+            ClientFrame::GroupCreate {
+                group,
+                epoch,
+                next,
+                mailbox,
+            } => vec![state.group_create(group, epoch, next, mailbox, bucket, addr)],
             ClientFrame::GroupCommit {
                 group,
                 epoch,
                 token,
                 next,
-            } => vec![state.group_commit(group, epoch, token, next, bucket)],
+                mailbox,
+                data,
+            } => vec![state.group_commit(group, epoch, token, next, mailbox, data, bucket)],
+            ClientFrame::GroupPost {
+                group,
+                epoch,
+                cap,
+                id,
+                data,
+            } => vec![state.group_post(group, epoch, cap, id, data, bucket)],
+            ClientFrame::GroupFetch {
+                group,
+                epoch,
+                cap,
+                since,
+            } => state.group_fetch(&group_reader, group, epoch, cap, since, &mut group_fetches),
             ClientFrame::AddrCreate { addr: address, key } => {
                 vec![state.create_address(address, key, addr)]
             }
@@ -3653,7 +4129,7 @@ async fn anonymous_session(
             ClientFrame::Ping => vec![ServerFrame::Pong],
             _ => vec![ServerFrame::error(
                 ErrorCode::Unauthenticated,
-                "this connection only accepts send, file chunks, group sequencing, mailbox addresses and ping",
+                "this connection only accepts send, file chunks, groups, mailbox addresses and ping",
             )],
         };
         let mut broken = false;
@@ -3672,6 +4148,7 @@ async fn anonymous_session(
         }
     }
     state.drop_reader(reader);
+    state.drop_group_reader(&group_reader);
     debug!("anonymous submission session closed");
 }
 
@@ -3838,15 +4315,51 @@ fn handle_frame(state: &RelayState, me: &UserId, frame: ClientFrame, conn: &mut 
             last_resort,
         } => vec![state.deposit_key_packages(me, packages, last_resort, conn)],
         ClientFrame::KeyPackage { user_id } => vec![state.key_package_for(user_id, conn)],
-        ClientFrame::GroupCreate { group, epoch, next } => {
-            vec![state.group_create(group, epoch, next, &mut conn.budget.sends, conn.addr)]
-        }
+        ClientFrame::GroupCreate {
+            group,
+            epoch,
+            next,
+            mailbox,
+        } => vec![state.group_create(
+            group,
+            epoch,
+            next,
+            mailbox,
+            &mut conn.budget.sends,
+            conn.addr,
+        )],
         ClientFrame::GroupCommit {
             group,
             epoch,
             token,
             next,
-        } => vec![state.group_commit(group, epoch, token, next, &mut conn.budget.sends)],
+            mailbox,
+            data,
+        } => vec![state.group_commit(
+            group,
+            epoch,
+            token,
+            next,
+            mailbox,
+            data,
+            &mut conn.budget.sends,
+        )],
+        ClientFrame::GroupPost {
+            group,
+            epoch,
+            cap,
+            id,
+            data,
+        } => vec![state.group_post(group, epoch, cap, id, data, &mut conn.budget.sends)],
+        ClientFrame::GroupFetch {
+            group,
+            epoch,
+            cap,
+            since,
+        } => {
+            let reader = conn.group_reader.clone();
+            state.group_fetch(&reader, group, epoch, cap, since, &mut conn.group_fetches)
+        }
         ClientFrame::Ping => vec![ServerFrame::Pong],
     };
     Answer::Frames(replies)
@@ -4270,7 +4783,10 @@ mod lifecycle_tests {
         // last one has no successor: the commit is refused, and the
         // increment that would panic under overflow checks never runs.
         assert!(matches!(
-            state.store.group_create(&group, u64::MAX, next, 1).unwrap(),
+            state
+                .store
+                .group_create(&group, u64::MAX, next, None, 1)
+                .unwrap(),
             Sequenced::Stands(_)
         ));
         assert!(matches!(
@@ -4464,7 +4980,7 @@ mod lifecycle_tests {
                 })
             )
         };
-        let mut conn = Conn::new(&state, addr(9));
+        let mut conn = Conn::new(&state, addr(9), 0);
         let me = outsider.user_id();
         for frame in [
             ClientFrame::Lookup {
@@ -4507,7 +5023,7 @@ mod lifecycle_tests {
             Some(ServerFrame::LookupResult { .. })
         ));
         // A registered key is let read on any connection.
-        let mut alice_conn = Conn::new(&state, addr(11));
+        let mut alice_conn = Conn::new(&state, addr(11), 1);
         let answer = handle_frame(
             &state,
             &alice.user_id(),

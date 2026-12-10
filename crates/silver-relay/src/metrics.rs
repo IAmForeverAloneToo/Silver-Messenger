@@ -297,6 +297,36 @@ pub fn render(state: &RelayState, tls: Option<&CertStore>) -> String {
         c.group_rejections,
     );
     t.gauge(
+        "silver_relay_group_mailboxes",
+        "Group mailboxes holding at least one item.",
+        s.group_mailboxes,
+    );
+    t.gauge(
+        "silver_relay_group_items",
+        "Items held in group mailboxes.",
+        s.group_items,
+    );
+    t.gauge(
+        "silver_relay_group_item_bytes",
+        "Bytes held in group mailboxes, which count against the store's total.",
+        s.group_item_bytes,
+    );
+    t.gauge(
+        "silver_relay_group_mailboxes_read",
+        "Group mailboxes a connection is reading right now.",
+        state.group_mailboxes_read() as u64,
+    );
+    t.counter(
+        "silver_relay_group_posts_total",
+        "Items filed in group mailboxes, commits among them.",
+        c.group_posts,
+    );
+    t.counter(
+        "silver_relay_group_posts_refused_total",
+        "Posts to group mailboxes refused (no capability, a stale epoch, no room, too many).",
+        c.refused_group_posts,
+    );
+    t.gauge(
         "silver_relay_devices",
         "Linked devices: identities whose bundle carries a device certificate.",
         s.devices,
@@ -568,6 +598,12 @@ mod tests {
             "silver_relay_device_revocations_total",
             "silver_relay_mailbox_addresses",
             "silver_relay_mailbox_addresses_read",
+            "silver_relay_group_mailboxes",
+            "silver_relay_group_items",
+            "silver_relay_group_item_bytes",
+            "silver_relay_group_mailboxes_read",
+            "silver_relay_group_posts_total",
+            "silver_relay_group_posts_refused_total",
         ] {
             assert!(text.contains(&format!("# TYPE {name} ")), "{name} typed");
         }

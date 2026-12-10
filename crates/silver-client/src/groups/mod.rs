@@ -39,12 +39,13 @@ use silver_protocol::blob::{self, BlobKey, CHUNK_BYTES, new_blob_id};
 use silver_protocol::device::MAX_DEVICES;
 use silver_protocol::encoding::b64_array;
 use silver_protocol::group::{
-    self, BlobRef, EXTENSION_DEVICE, EXTENSION_EVERYDAY, EXTENSION_GROUP, EXTENSION_SEAL,
-    GroupBody, GroupId, GroupKind, GroupPlaintext, MAX_KEY_PACKAGES, MAX_MEMBERS, MAX_PARKED_BYTES,
+    self, BlobRef, EXTENSION_DEVICE, EXTENSION_EVERYDAY, EXTENSION_GROUP, EXTENSION_MAILBOX,
+    EXTENSION_SEAL, GroupBody, GroupId, GroupKind, GroupPlaintext, MAILBOX_KEY_LABEL,
+    MAILBOX_LABEL, MAILBOX_PAST_EPOCHS, MAX_KEY_PACKAGES, MAX_MEMBERS, MAX_PARKED_BYTES,
     MAX_PARKED_HANDSHAKE_BYTES, REJOIN_PROOF_DOMAIN, SEQUENCER_LABEL, SilverGroup, decode_seal_key,
     encode_seal_key, rejoin_statement,
 };
-use silver_protocol::wire::KeyPackageDeposit;
+use silver_protocol::wire::{GroupItem, KeyPackageDeposit};
 use silver_protocol::{
     Body, Content, DeviceCertificate, DhPublic, Envelope, Identity, LogHead, UserId,
     seal_bytes_unsigned_to,
@@ -117,6 +118,11 @@ const REVOKED_KEPT: usize = 4096;
 const FORGOTTEN_KEPT: usize = 256;
 /// Message ids remembered per group, against duplicates.
 const SEEN_IDS: usize = 256;
+/// Hashes of the MLS messages read per group, against the same message
+/// arriving twice: from the group mailbox and by envelope, when a post
+/// that went in was not known to have gone in and its envelopes followed,
+/// or from the mailbox again after a restart.
+const SEEN_MLS: usize = 512;
 /// Application messages from this many past epochs still decrypt.
 const PAST_EPOCHS: usize = 3;
 /// How far out of order one sender's application messages may arrive and
@@ -149,6 +155,11 @@ pub struct MemberInfo {
     pub device: UserId,
     pub seal: DhPublic,
     pub admin: bool,
+    /// The leaf declares the group mailbox (`docs/PROTOCOL.md` section
+    /// 13.11): its client reads what the group says there, and gets no
+    /// envelope for it unless the mailbox would not take it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mailbox: bool,
 }
 
 /// The short forms of `ids`, for a message that names members.
@@ -199,6 +210,29 @@ struct EpochToken {
     #[serde(with = "b64_array")]
     token: [u8; 32],
 }
+
+/// What opens the group mailbox at one epoch (`docs/PROTOCOL.md` section
+/// 13.11): the capability shown to the relay, and the key items of that
+/// epoch are sealed under. Kept for the epochs whose items are still
+/// read. Kept out of `Debug`, which reaches logs.
+#[derive(Clone, Serialize, Deserialize)]
+struct MailboxKey {
+    epoch: u64,
+    #[serde(with = "b64_array")]
+    cap: [u8; 32],
+    #[serde(with = "b64_array")]
+    key: [u8; 32],
+}
+
+impl std::fmt::Debug for MailboxKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MailboxKey({}, ..)", self.epoch)
+    }
+}
+
+/// The hash of an MLS message read, against reading it twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Seen(#[serde(with = "b64_array")] [u8; 32]);
 
 /// A handshake message from a later epoch than ours, kept until the
 /// epochs between arrive.
@@ -273,6 +307,15 @@ pub struct GroupRecord {
     /// reason to ask the sequencer, never one to change state by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ahead_seen_ms: Option<u64>,
+    /// The group mailbox's keys for the epochs whose items are still read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mailbox_keys: Vec<MailboxKey>,
+    /// The position in the group mailbox read up to.
+    #[serde(default)]
+    pub mailbox_read: u64,
+    /// The MLS messages read lately, by hash.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    seen_mls: VecDeque<Seen>,
 }
 
 /// An invite-link secret. Kept out of `Debug`, which reaches logs.
@@ -599,12 +642,57 @@ pub struct Upload {
 /// Envelopes to submit, one per member, and the blobs to upload first
 /// when an MLS message did not fit the envelope (a commit and its Welcome
 /// can both be parked).
+///
+/// With the group mailbox (`docs/PROTOCOL.md` section 13.11), the members
+/// who read it get the message as one item, `post`, and `fallback` holds
+/// their envelopes, to submit instead if the relay does not take the post.
 #[derive(Debug, Default)]
 pub struct Outgoing {
     /// The message id, for an application message.
     pub id: Option<String>,
     pub envelopes: Vec<Envelope>,
     pub uploads: Vec<Upload>,
+    pub post: Option<Post>,
+    pub fallback: Vec<Envelope>,
+}
+
+/// An item for the group mailbox, and what files it there.
+#[derive(Clone)]
+pub struct Post {
+    pub group: GroupId,
+    pub epoch: u64,
+    pub cap: [u8; 32],
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for Post {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Post")
+            .field("group", &self.group)
+            .field("epoch", &self.epoch)
+            .field("bytes", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A group mailbox this client reads, at its current epoch, from after
+/// the position it has read up to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MailboxWatch {
+    pub group: GroupId,
+    pub epoch: u64,
+    pub cap: [u8; 32],
+    pub since: u64,
+}
+
+impl std::fmt::Debug for MailboxWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MailboxWatch")
+            .field("group", &self.group)
+            .field("epoch", &self.epoch)
+            .field("since", &self.since)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A commit built and staged, waiting for the sequencer's answer.
@@ -617,6 +705,9 @@ pub struct Staged {
     pub token: [u8; 32],
     /// The hash of the next epoch's token, for the relay to keep.
     pub next: [u8; 32],
+    /// The hash of the next epoch's group mailbox capability, for the
+    /// relay to keep, when this client uses the group mailbox.
+    pub mailbox: Option<[u8; 32]>,
 }
 
 /// What [`Groups::create`] asks the sequencer for.
@@ -625,6 +716,9 @@ pub struct Created {
     pub group: GroupId,
     pub epoch: u64,
     pub next: [u8; 32],
+    /// The hash of the epoch's group mailbox capability, when this client
+    /// uses the group mailbox.
+    pub mailbox: Option<[u8; 32]>,
 }
 
 struct StagedCommitData {
@@ -638,6 +732,10 @@ struct StagedCommitData {
     /// receives — every later commit refused as stale, waiting for one
     /// that does not exist.
     outgoing: Outgoing,
+    /// The commit sealed as an item of the group mailbox, for the members
+    /// who read it; their envelopes, in `outgoing.fallback`, go only if
+    /// the relay did not append it.
+    item: Option<Vec<u8>>,
     change: Change,
 }
 
@@ -700,6 +798,10 @@ pub struct Groups {
     /// extension type (`docs/PROTOCOL.md` section 13.3); always, except
     /// where a test stands in for a client from before 0.10.0.
     declare_everyday: bool,
+    /// Whether this client uses the group mailbox (section 13.11): its
+    /// leaves declare it, it posts to it and reads from it. The front end
+    /// turns it on when the relay keeps group mailboxes.
+    mailbox: bool,
 }
 
 impl Groups {
@@ -768,6 +870,7 @@ impl Groups {
             handles: HashMap::new(),
             staged: HashMap::new(),
             declare_everyday: true,
+            mailbox: false,
         }
     }
 
@@ -777,6 +880,19 @@ impl Groups {
     /// does not declare it, to see what its peers withhold.
     pub fn declare_everyday(&mut self, declare: bool) {
         self.declare_everyday = declare;
+    }
+
+    /// Use the group mailbox (`docs/PROTOCOL.md` section 13.11) from now
+    /// on, or stop: the front end says so from the relay's features. The
+    /// leaves made from now on declare it, and a leaf in the tree that
+    /// does not is refreshed ([`Groups::self_updates_due`]).
+    pub fn set_mailbox(&mut self, on: bool) {
+        self.mailbox = on;
+    }
+
+    /// Whether this client uses the group mailbox.
+    pub fn uses_mailbox(&self) -> bool {
+        self.mailbox
     }
 
     /// The identity this engine acts for: this key's own on a primary,
@@ -1081,6 +1197,9 @@ impl Groups {
         if self.declare_everyday {
             extensions.push(ExtensionType::Unknown(EXTENSION_EVERYDAY));
         }
+        if self.mailbox {
+            extensions.push(ExtensionType::Unknown(EXTENSION_MAILBOX));
+        }
         Capabilities::new(None, Some(&[CIPHERSUITE]), Some(&extensions), None, None)
     }
 
@@ -1319,6 +1438,8 @@ impl Groups {
         )
         .map_err(mls_err)?;
         let token = token_of(&group, &id, self.provider.crypto())?;
+        let mailbox = mailbox_key_of(&group, &id, self.provider.crypto())?;
+        let mailbox_hash = self.mailbox.then(|| group::mailbox_hash(&mailbox.cap));
         self.handles.insert(id, group);
         self.file.groups.insert(
             id,
@@ -1330,6 +1451,7 @@ impl Groups {
                     device: self.device(),
                     seal: self.identity.dh_public(),
                     admin: true,
+                    mailbox: self.mailbox,
                 }],
                 state: GroupState::Active,
                 tokens: vec![EpochToken { epoch: 0, token }],
@@ -1346,6 +1468,9 @@ impl Groups {
                 removed: Vec::new(),
                 behind: None,
                 ahead_seen_ms: None,
+                mailbox_keys: vec![mailbox],
+                mailbox_read: 0,
+                seen_mls: VecDeque::new(),
             },
         );
         self.persist()?;
@@ -1353,6 +1478,7 @@ impl Groups {
             group: id,
             epoch: 0,
             next: group::token_hash(&token),
+            mailbox: mailbox_hash,
         })
     }
 
@@ -1371,10 +1497,12 @@ impl Groups {
         let handle = load_handle(&mut self.handles, &self.provider, group)?;
         let epoch = handle.epoch().as_u64();
         let token = token_of(handle, group, self.provider.crypto())?;
+        let mailbox = mailbox_key_of(handle, group, self.provider.crypto())?;
         Ok(Created {
             group: *group,
             epoch,
             next: group::token_hash(&token),
+            mailbox: self.mailbox.then(|| group::mailbox_hash(&mailbox.cap)),
         })
     }
 
@@ -1390,6 +1518,7 @@ impl Groups {
                     epoch: pair[0].epoch,
                     token: pair[0].token,
                     next: group::token_hash(&pair[1].token),
+                    mailbox: None,
                 });
             }
         }
@@ -1427,6 +1556,7 @@ impl Groups {
                 device: leaf.device,
                 seal: leaf.seal,
                 admin: record.is_admin(&leaf.account),
+                mailbox: leaf.mailbox,
             });
             parsed.push(kp);
         }
@@ -1756,11 +1886,15 @@ impl Groups {
                 seen.saturating_add(BEHIND_GRACE_MS) <= now_ms
                     && record.leaf_updated_ms.saturating_add(PROBE_EVERY_MS) <= now_ms
             });
-            let behind = self.declare_everyday
-                && load_handle(&mut self.handles, &self.provider, &id)
-                    .ok()
-                    .and_then(|h| h.own_leaf_node().map(declares_everyday))
-                    .is_some_and(|declares| !declares);
+            let own_leaf = load_handle(&mut self.handles, &self.provider, &id)
+                .ok()
+                .and_then(|h| {
+                    h.own_leaf_node()
+                        .map(|l| (declares_everyday(l), declares_mailbox(l)))
+                });
+            let behind = own_leaf.is_some_and(|(everyday, mailbox)| {
+                (self.declare_everyday && !everyday) || (self.mailbox && !mailbox)
+            });
             if by_age || behind || confirm || probe {
                 due.push(id);
             }
@@ -1825,6 +1959,7 @@ impl Groups {
         let handle = self.handles.get_mut(group).ok_or(GroupError::NoSuchGroup)?;
         let epoch = handle.epoch().as_u64();
         let token = token_of(handle, group, crypto)?;
+        let mailbox = mailbox_key_of(handle, group, crypto)?;
         let builder = proposals(handle.commit_builder())?.leaf_node_parameters(leaf);
         let bundle = builder
             .load_psks(self.provider.storage())
@@ -1833,13 +1968,18 @@ impl Groups {
             .map_err(mls_err)?
             .stage_commit(&self.provider)
             .map_err(mls_err)?;
-        let next_token: [u8; 32] = handle
+        let pending = handle
             .pending_commit()
-            .ok_or_else(|| GroupError::Mls("no pending commit after staging".into()))?
-            .export_secret(crypto, SEQUENCER_LABEL, group.as_bytes(), 32)
-            .map_err(mls_err)?
-            .try_into()
-            .map_err(|_| GroupError::Mls("exporter length".into()))?;
+            .ok_or_else(|| GroupError::Mls("no pending commit after staging".into()))?;
+        let next_export = |label: &str| -> Result<[u8; 32]> {
+            pending
+                .export_secret(crypto, label, group.as_bytes(), 32)
+                .map_err(mls_err)?
+                .try_into()
+                .map_err(|_| GroupError::Mls("exporter length".into()))
+        };
+        let next_token = next_export(SEQUENCER_LABEL)?;
+        let next_mailbox = next_export(MAILBOX_LABEL)?;
         let (commit, welcome, _) = bundle.into_messages();
         let commit = commit.tls_serialize_detached().map_err(mls_err)?;
         let welcome = welcome
@@ -1850,24 +1990,39 @@ impl Groups {
         // not been asked and the commit is not merged, so a failure here
         // is a staged commit the caller discards and nothing else.
         let mut outgoing = Outgoing::default();
+        let mut item = None;
         if !recipients.is_empty() {
             let (body, upload) = self.frame(group, GroupKind::Handshake, commit)?;
             outgoing.uploads.extend(upload);
-            outgoing.envelopes.extend(self.seal_to(&recipients, &body)?);
+            let (readers, others) = self.split_readers(recipients);
+            outgoing.envelopes.extend(self.seal_to(&others, &body)?);
+            if !readers.is_empty() {
+                // The commit is appended with the sequencer's answer
+                // (section 13.11), filed under the epoch it leaves.
+                item = Some(seal_body(&mailbox, group, &body)?);
+                outgoing.fallback = self.seal_to(&readers, &body)?;
+            }
         }
         if let (Some(welcome), false) = (welcome, added.is_empty()) {
             let (body, upload) = self.frame(group, GroupKind::Welcome, welcome)?;
             outgoing.uploads.extend(upload);
             outgoing.envelopes.extend(self.seal_to(&added, &body)?);
         }
-        self.staged
-            .insert(*group, StagedCommitData { outgoing, change });
+        self.staged.insert(
+            *group,
+            StagedCommitData {
+                outgoing,
+                item,
+                change,
+            },
+        );
         self.persist()?;
         Ok(Staged {
             group: *group,
             epoch,
             token,
             next: group::token_hash(&next_token),
+            mailbox: self.mailbox.then(|| group::mailbox_hash(&next_mailbox)),
         })
     }
 
@@ -1875,19 +2030,49 @@ impl Groups {
     /// epoch's token, and return the envelopes to fan out (the commit to
     /// every member that was there, the Welcome to every member added).
     pub fn commit_staged(&mut self, group: &GroupId, now_ms: u64) -> Result<Outgoing> {
-        let data = self.staged.remove(group).ok_or(GroupError::NothingStaged)?;
+        self.commit_staged_with(group, now_ms, false)
+    }
+
+    /// The commit as an item of the group mailbox, for the relay to append
+    /// as it moves the sequencer on (`GroupCommit`'s `data`), and the
+    /// blobs it names, taken out of what [`Groups::commit_staged_with`]
+    /// returns: they go up first, since a reader may fetch the item as
+    /// soon as it is appended. `None` when no member reads the mailbox.
+    pub fn take_staged_item(&mut self, group: &GroupId) -> Option<(Vec<u8>, Vec<Upload>)> {
+        let data = self.staged.get_mut(group)?;
+        let item = data.item.clone()?;
+        Some((item, std::mem::take(&mut data.outgoing.uploads)))
+    }
+
+    /// [`Groups::commit_staged`], `appended` saying whether the relay
+    /// appended the commit's item to the group mailbox (`GroupState`
+    /// carried a position): if it did not, the members who read the
+    /// mailbox get envelopes like everyone else.
+    pub fn commit_staged_with(
+        &mut self,
+        group: &GroupId,
+        now_ms: u64,
+        appended: bool,
+    ) -> Result<Outgoing> {
+        let mut data = self.staged.remove(group).ok_or(GroupError::NothingStaged)?;
+        let fallback = std::mem::take(&mut data.outgoing.fallback);
+        if !appended || data.item.is_none() {
+            data.outgoing.envelopes.extend(fallback);
+        }
         let handle = self.handles.get_mut(group).ok_or(GroupError::NoSuchGroup)?;
         handle
             .merge_pending_commit(&self.provider)
             .map_err(mls_err)?;
         let epoch = handle.epoch().as_u64();
         let token = token_of(handle, group, self.provider.crypto())?;
+        let mailbox = mailbox_key_of(handle, group, self.provider.crypto())?;
         let extension = extension_of(handle.extensions())?;
         let members = members_of(handle, &extension)?;
         let account = self.account();
         let record = self.record_mut(group)?;
         record.members = members;
         push_token(record, epoch, token);
+        push_mailbox(record, mailbox);
         // The sequencer took a commit at our epoch, so nothing had moved
         // past it: whatever said otherwise is answered.
         record.behind = None;
@@ -1939,6 +2124,7 @@ impl Groups {
         let mut outgoing = Outgoing::default();
         if !recipients.is_empty() {
             let handle = load_handle(&mut self.handles, &self.provider, group)?;
+            let mailbox = mailbox_key_of(handle, group, self.provider.crypto())?;
             let proposal = handle
                 .leave_group(&self.provider, &self.signer)
                 .map_err(mls_err)?
@@ -1946,7 +2132,7 @@ impl Groups {
                 .map_err(mls_err)?;
             let (body, upload) = self.frame(group, GroupKind::Handshake, proposal)?;
             outgoing.uploads.extend(upload);
-            outgoing.envelopes = self.seal_to(&recipients, &body)?;
+            self.address(&mut outgoing, recipients, &mailbox, group, &body)?;
         }
         self.drop_state(group);
         self.record_mut(group)?.state = GroupState::Left;
@@ -1995,6 +2181,7 @@ impl Groups {
         }
         .encode()?;
         let handle = load_handle(&mut self.handles, &self.provider, group)?;
+        let mailbox = mailbox_key_of(handle, group, self.provider.crypto())?;
         let message = handle
             .create_message(&self.provider, &self.signer, &plaintext)
             .map_err(mls_err)?
@@ -2002,16 +2189,51 @@ impl Groups {
             .map_err(mls_err)?;
         let recipients = self.others(group)?;
         let (body, upload) = self.frame(group, GroupKind::Message, message)?;
-        let envelopes = self.seal_to(&recipients, &body)?;
+        let mut outgoing = Outgoing {
+            id: Some(id),
+            uploads: upload.into_iter().collect(),
+            ..Outgoing::default()
+        };
+        self.address(&mut outgoing, recipients, &mailbox, group, &body)?;
         if let Some(seconds) = timer {
             self.record_mut(group)?.expire_after_s = seconds;
         }
         self.persist()?;
-        Ok(Outgoing {
-            id: Some(id),
-            envelopes,
-            uploads: upload.into_iter().collect(),
-        })
+        Ok(outgoing)
+    }
+
+    /// `members` split into those who read the group mailbox, when this
+    /// client uses it, and the rest.
+    fn split_readers(&self, members: Vec<MemberInfo>) -> (Vec<MemberInfo>, Vec<MemberInfo>) {
+        if !self.mailbox {
+            return (Vec::new(), members);
+        }
+        members.into_iter().partition(|m| m.mailbox)
+    }
+
+    /// Address `body` to `recipients`: one post to the group mailbox for
+    /// the members who read it, with their envelopes kept as the fallback,
+    /// and an envelope each for the rest.
+    fn address(
+        &self,
+        outgoing: &mut Outgoing,
+        recipients: Vec<MemberInfo>,
+        mailbox: &MailboxKey,
+        group: &GroupId,
+        body: &GroupBody,
+    ) -> Result<()> {
+        let (readers, others) = self.split_readers(recipients);
+        outgoing.envelopes = self.seal_to(&others, body)?;
+        if !readers.is_empty() {
+            outgoing.post = Some(Post {
+                group: *group,
+                epoch: mailbox.epoch,
+                cap: mailbox.cap,
+                data: seal_body(mailbox, group, body)?,
+            });
+            outgoing.fallback = self.seal_to(&readers, body)?;
+        }
+        Ok(())
     }
 
     /// Every leaf but this device's own: the identity's other devices
@@ -2059,7 +2281,7 @@ impl Groups {
         Ok(Outgoing {
             id: None,
             envelopes: vec![envelope],
-            uploads: Vec::new(),
+            ..Outgoing::default()
         })
     }
 
@@ -2104,9 +2326,8 @@ impl Groups {
         self.record_mut(group)?.state = GroupState::OutOfSync { since_ms: now_ms };
         self.persist()?;
         Ok(Outgoing {
-            id: None,
             envelopes,
-            uploads: Vec::new(),
+            ..Outgoing::default()
         })
     }
 
@@ -2252,6 +2473,164 @@ impl Groups {
         // ciphertext already read would decrypt again (SM-G-12).
         self.persist()?;
         events
+    }
+
+    // --- the group mailbox ---------------------------------------------------------
+
+    /// The group mailboxes to read (`docs/PROTOCOL.md` section 13.11): one
+    /// for each group this client is in, invited to or out of sync with,
+    /// each of which it keeps in step, at the epoch it stands at, from
+    /// after the position read up to. Empty while the mailbox is not used.
+    pub fn mailbox_watches(&mut self) -> Vec<MailboxWatch> {
+        if !self.mailbox {
+            return Vec::new();
+        }
+        let read: Vec<(GroupId, u64)> = self
+            .file
+            .groups
+            .iter()
+            .filter(|(_, r)| reads_mailbox(&r.state))
+            .map(|(id, r)| (*id, r.mailbox_read))
+            .collect();
+        let mut watches = Vec::with_capacity(read.len());
+        for (group, since) in read {
+            let Ok(handle) = load_handle(&mut self.handles, &self.provider, &group) else {
+                continue;
+            };
+            if let Ok(key) = mailbox_key_of(handle, &group, self.provider.crypto()) {
+                watches.push(MailboxWatch {
+                    group,
+                    epoch: key.epoch,
+                    cap: key.cap,
+                    since,
+                });
+            }
+        }
+        watches
+    }
+
+    /// Open an item read from `group`'s mailbox: the group body inside,
+    /// for [`Groups::receive_item`] once its MLS message is to hand
+    /// (fetched from the blob store, if it is parked). `None` for an item
+    /// this client holds no key for: one filed before it joined, or so
+    /// long ago that the key is gone. Only a handshake or an application
+    /// message comes this way; anything else is refused.
+    pub fn open_item(&mut self, group: &GroupId, item: &GroupItem) -> Result<Option<GroupBody>> {
+        let record = self.record(group)?;
+        if !reads_mailbox(&record.state) {
+            return Ok(None);
+        }
+        let key = match record.mailbox_keys.iter().find(|k| k.epoch == item.epoch) {
+            Some(key) => key.clone(),
+            None => {
+                let handle = load_handle(&mut self.handles, &self.provider, group)?;
+                if handle.epoch().as_u64() != item.epoch {
+                    return Ok(None);
+                }
+                mailbox_key_of(handle, group, self.provider.crypto())?
+            }
+        };
+        let bytes = group::open_item(&key.key, group, item.epoch, &item.data)?;
+        match Body::decode(&bytes)? {
+            Body::Group(body)
+                if body.group == *group
+                    && matches!(body.kind, GroupKind::Handshake | GroupKind::Message) =>
+            {
+                Ok(Some(body))
+            }
+            _ => Err(GroupError::Mls(
+                "a group mailbox item that is not a group message".into(),
+            )),
+        }
+    }
+
+    /// Handle a body read from the group mailbox, `mls` being its MLS
+    /// message as for [`Groups::receive`]. Items come in the order the
+    /// sequencer took the commits, so nothing from a later epoch is held;
+    /// a handshake from an earlier one is passed over without a word: it
+    /// is this client's own commit coming back, or one it took by
+    /// envelope already.
+    pub fn receive_item(
+        &mut self,
+        body: &GroupBody,
+        mls: &[u8],
+        now_ms: u64,
+    ) -> Result<Vec<GroupEvent>> {
+        if !matches!(body.kind, GroupKind::Handshake | GroupKind::Message) {
+            return Err(GroupError::Mls(
+                "a group mailbox item that is not a group message".into(),
+            ));
+        }
+        let group = body.group;
+        if !reads_mailbox(&self.record(&group)?.state) {
+            return Ok(Vec::new());
+        }
+        if let Some(epoch) = handshake_epoch(mls) {
+            let ours = load_handle(&mut self.handles, &self.provider, &group)?
+                .epoch()
+                .as_u64();
+            if epoch < ours {
+                return Ok(Vec::new());
+            }
+            // The relay hands a reader nothing past the first item of a
+            // later epoch than its own, and the commit leaving each epoch
+            // is filed under it, so commits come from the mailbox in
+            // order and nothing is held for later here (section 13.11).
+            // One from ahead was written so by whoever sealed it, a
+            // member of an epoch this client is in; it is dropped, and
+            // is only a reason to ask the sequencer where the group
+            // stands, as one dropped from a full hold queue is.
+            if epoch > ours {
+                let record = self.record_mut(&group)?;
+                if record.ahead_seen_ms.is_none() {
+                    record.ahead_seen_ms = Some(now_ms);
+                    self.persist()?;
+                }
+                return Ok(vec![GroupEvent::Refused {
+                    group,
+                    reason: format!(
+                        "a change for epoch {epoch} in the group mailbox, ahead of ours ({ours}), was dropped"
+                    ),
+                }]);
+            }
+        }
+        let account = self.account();
+        let events = self.receive_protocol_message(group, account, mls, now_ms);
+        self.persist()?;
+        events
+    }
+
+    /// A page of `group`'s mailbox said its sequencer stands at `stands`.
+    /// Past this client's epoch, that is noted as the sequencer's word
+    /// that the group moved on, for the next self-update to settle
+    /// ([`Groups::sequencer_ahead`]), and never more than noted: the page
+    /// may only have overtaken the envelope with the commit.
+    pub fn note_stands(&mut self, group: &GroupId, stands: u64, now_ms: u64) -> Result<()> {
+        if self.record(group)?.state != GroupState::Active {
+            return Ok(());
+        }
+        let ours = load_handle(&mut self.handles, &self.provider, group)?
+            .epoch()
+            .as_u64();
+        let record = self.record_mut(group)?;
+        if stands > ours && record.behind.is_none() {
+            record.behind = Some(Behind {
+                epoch: stands,
+                since_ms: now_ms,
+            });
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    /// `group`'s mailbox has been read up to position `seq`.
+    pub fn note_mailbox_read(&mut self, group: &GroupId, seq: u64) -> Result<()> {
+        let record = self.record_mut(group)?;
+        if seq > record.mailbox_read {
+            record.mailbox_read = seq;
+            self.persist()?;
+        }
+        Ok(())
     }
 
     fn receive_welcome(
@@ -2435,8 +2814,14 @@ impl Groups {
             }
         };
         let epoch = handle.epoch().as_u64();
-        let token = match token_of(&handle, &group, self.provider.crypto()) {
-            Ok(token) => token,
+        let keys = token_of(&handle, &group, self.provider.crypto()).and_then(|token| {
+            Ok((
+                token,
+                mailbox_key_of(&handle, &group, self.provider.crypto())?,
+            ))
+        });
+        let (token, mailbox) = match keys {
+            Ok(keys) => keys,
             Err(e) => {
                 let _ = handle.delete(self.provider.storage());
                 return Err(e);
@@ -2479,6 +2864,14 @@ impl Groups {
                 .unwrap_or_default(),
             behind: None,
             ahead_seen_ms: None,
+            mailbox_keys: vec![mailbox],
+            // Where this client stopped reading, if it was here before:
+            // nothing filed before that is for it now.
+            mailbox_read: previous.as_ref().map_or(0, |r| r.mailbox_read),
+            seen_mls: previous
+                .as_ref()
+                .map(|r| r.seen_mls.clone())
+                .unwrap_or_default(),
             seen: previous.map(|r| r.seen).unwrap_or_default(),
         };
         self.file.groups.insert(group, record);
@@ -2555,7 +2948,28 @@ impl Groups {
             // nothing new.
             _ => return Ok(Vec::new()),
         }
+        // The same message twice, by envelope and from the mailbox: the
+        // second would only fail to decrypt, its keys spent.
+        let digest = Seen(Sha256::digest(mls).into());
+        if self.record(&group)?.seen_mls.contains(&digest) {
+            return Ok(Vec::new());
+        }
+        let held_before = self.record(&group)?.held.len();
         let mut events = self.process_one(group, from, mls, now_ms, now_ms)?;
+        // Remembered once read: not when refused, nor when held for a
+        // later epoch, which is not read yet.
+        let held = self.record(&group)?.held.len() > held_before;
+        if !held
+            && !events
+                .iter()
+                .any(|e| matches!(e, GroupEvent::Refused { .. }))
+        {
+            let record = self.record_mut(&group)?;
+            record.seen_mls.push_back(digest);
+            while record.seen_mls.len() > SEEN_MLS {
+                record.seen_mls.pop_front();
+            }
+        }
         // Held messages may be readable now.
         let mut progressed = true;
         while progressed {
@@ -2876,6 +3290,7 @@ impl Groups {
                         }
                         let epoch = handle.epoch().as_u64();
                         let token = token_of(handle, &group, crypto)?;
+                        let mailbox = mailbox_key_of(handle, &group, crypto)?;
                         // The tree after the commit must still read. If it
                         // does not, the commit that made it is the fault
                         // and its committer is named: returning an error
@@ -2916,6 +3331,7 @@ impl Groups {
                             record.state = GroupState::Active;
                         }
                         push_token(record, epoch, token);
+                        push_mailbox(record, mailbox);
                         record.caught_up(epoch);
                         record.note_change(&change);
                         // An admin no more: the links this device made stop
@@ -3163,6 +3579,7 @@ impl Groups {
             device: leaf.device,
             seal: leaf.seal,
             admin: was_admin,
+            mailbox: leaf.mailbox,
         }];
         self.stage(
             group,
@@ -3324,6 +3741,49 @@ fn push_token(record: &mut GroupRecord, epoch: u64, token: [u8; 32]) {
     }
 }
 
+/// `body` sealed as an item of the group mailbox at `mailbox`'s epoch.
+fn seal_body(mailbox: &MailboxKey, group: &GroupId, body: &GroupBody) -> Result<Vec<u8>> {
+    let bytes = Body::Group(body.clone()).encode()?;
+    Ok(group::seal_item(
+        &mailbox.key,
+        group,
+        mailbox.epoch,
+        &bytes,
+    )?)
+}
+
+/// The group mailbox's capability and key at the epoch `handle` stands
+/// at (`docs/PROTOCOL.md` section 13.11).
+fn mailbox_key_of(
+    handle: &MlsGroup,
+    group: &GroupId,
+    crypto: &impl OpenMlsCrypto,
+) -> Result<MailboxKey> {
+    let export = |label: &str| -> Result<[u8; 32]> {
+        handle
+            .export_secret(crypto, label, group.as_bytes(), 32)
+            .map_err(mls_err)?
+            .try_into()
+            .map_err(|_| GroupError::Mls("exporter length".into()))
+    };
+    Ok(MailboxKey {
+        epoch: handle.epoch().as_u64(),
+        cap: export(MAILBOX_LABEL)?,
+        key: export(MAILBOX_KEY_LABEL)?,
+    })
+}
+
+/// Keep `key`, and the keys of the epochs before it whose items are
+/// still read; older ones go, and with them the means to read what was
+/// said then.
+fn push_mailbox(record: &mut GroupRecord, key: MailboxKey) {
+    let floor = key.epoch.saturating_sub(MAILBOX_PAST_EPOCHS);
+    record
+        .mailbox_keys
+        .retain(|k| k.epoch < key.epoch && k.epoch >= floor);
+    record.mailbox_keys.push(key);
+}
+
 fn parse_key_package(data: &[u8], crypto: &impl OpenMlsCrypto) -> Result<KeyPackage> {
     let message = MlsMessageIn::tls_deserialize_exact(data)
         .map_err(|e| GroupError::KeyPackage(e.to_string()))?;
@@ -3355,6 +3815,8 @@ struct Leaf {
     /// The leaf declares the everyday extension type: its client reads
     /// an edit, a deletion, a reaction and a timer (section 13.3).
     everyday: bool,
+    /// The leaf declares the group mailbox (section 13.11).
+    mailbox: bool,
 }
 
 /// Whether `leaf` declares the everyday extension type.
@@ -3362,6 +3824,32 @@ fn declares_everyday(leaf: &LeafNode) -> bool {
     leaf.capabilities()
         .extensions()
         .contains(&ExtensionType::Unknown(EXTENSION_EVERYDAY))
+}
+
+/// Whether a group in `state` reads its mailbox: one this client keeps
+/// in step.
+fn reads_mailbox(state: &GroupState) -> bool {
+    matches!(
+        state,
+        GroupState::Active | GroupState::Invited { .. } | GroupState::OutOfSync { .. }
+    )
+}
+
+/// The epoch an MLS handshake message names in its header; `None` for an
+/// application message, or bytes that are not an MLS message at all.
+fn handshake_epoch(mls: &[u8]) -> Option<u64> {
+    let message = MlsMessageIn::tls_deserialize_exact(mls).ok()?;
+    let protocol: ProtocolMessage = message.try_into_protocol_message().ok()?;
+    protocol
+        .is_handshake_message()
+        .then(|| protocol.epoch().as_u64())
+}
+
+/// Whether `leaf` declares the group mailbox.
+fn declares_mailbox(leaf: &LeafNode) -> bool {
+    leaf.capabilities()
+        .extensions()
+        .contains(&ExtensionType::Unknown(EXTENSION_MAILBOX))
 }
 
 /// The identity a leaf belongs to (`docs/PROTOCOL.md` section 13.1 and
@@ -3437,6 +3925,7 @@ fn verify_leaf(leaf: &LeafNode, expected: Option<&UserId>) -> Result<Leaf> {
         device,
         seal,
         everyday: declares_everyday(leaf),
+        mailbox: declares_mailbox(leaf),
     })
 }
 
@@ -3515,6 +4004,7 @@ fn members_of(handle: &MlsGroup, extension: &SilverGroup) -> Result<Vec<MemberIn
             device: leaf.device,
             seal: leaf.seal,
             admin: extension.is_admin(&leaf.account),
+            mailbox: leaf.mailbox,
         });
     }
     Ok(members)

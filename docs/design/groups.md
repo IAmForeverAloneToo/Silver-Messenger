@@ -232,6 +232,14 @@ What fan-out leaves the relay: a burst of envelopes from one anonymous
 connection to a set of recipients, from which it can infer that those
 recipients form a group and roughly how large it is. Section 10 says so.
 
+From 1.1.0 there is a group mailbox after all, built to answer those
+objections (protocol section 13.11, `docs/design/addresses.md` section
+5): the relay serves whoever shows a capability only the epoch's
+members can compute, on the anonymous connection, so it keeps no
+membership list; cursors stay with the clients; a group has a cap of
+its own inside the relay's total for mail; and every failure falls back
+to fan-out, which members on older clients go on getting.
+
 ### 5.2 The epoch sequencer
 
 MLS needs every member to apply the same commit for each epoch; two

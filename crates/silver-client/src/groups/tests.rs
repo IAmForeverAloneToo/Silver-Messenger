@@ -224,6 +224,7 @@ fn a_group_is_created_joined_and_messaged() {
         id: out.id.clone(),
         envelopes: out.envelopes.clone(),
         uploads: Vec::new(),
+        ..Outgoing::default()
     };
     deliver(out, &mut [&mut alice, &mut carol], &mut blobs);
     for party in [&mut alice, &mut carol] {
@@ -245,13 +246,11 @@ fn a_group_is_created_joined_and_messaged() {
             }]
         );
     }
-    // Delivered twice: MLS refuses the replay (the front end drops
-    // duplicate envelopes by id before they get here).
+    // Delivered twice: the second copy is passed over without a word, as
+    // one from the group mailbox and by envelope both would be (the front
+    // end drops duplicate envelopes by id before they get here).
     deliver(copy, &mut [&mut alice, &mut carol], &mut blobs);
-    assert!(matches!(
-        alice.drain(&blobs).as_slice(),
-        [GroupEvent::Refused { .. }]
-    ));
+    assert!(alice.drain(&blobs).is_empty());
     // Carol answers.
     let out = carol
         .groups
@@ -828,6 +827,7 @@ fn a_commit_that_breaks_the_rules_breaks_the_group_for_everyone_honest() {
             id: None,
             envelopes,
             uploads: Vec::new(),
+            ..Outgoing::default()
         },
         &mut [&mut alice, &mut carol],
         &mut blobs,
@@ -876,6 +876,7 @@ fn commits_that_cross_on_the_wire_are_held_and_applied_in_order() {
             .cloned()
             .collect(),
         uploads: Vec::new(),
+        ..Outgoing::default()
     };
     let to_bob = move |out: &Outgoing| Outgoing {
         id: None,
@@ -886,6 +887,7 @@ fn commits_that_cross_on_the_wire_are_held_and_applied_in_order() {
             .cloned()
             .collect(),
         uploads: Vec::new(),
+        ..Outgoing::default()
     };
     deliver(to_carol(&second), &mut [&mut carol], &mut blobs);
     assert!(carol.drain(&blobs).is_empty(), "held for the epoch between");
@@ -935,6 +937,7 @@ fn a_member_out_of_sync_is_removed_and_added_back() {
                     .cloned()
                     .collect(),
                 uploads: Vec::new(),
+                ..Outgoing::default()
             },
             &mut [&mut bob],
             &mut blobs,
@@ -1073,6 +1076,7 @@ fn a_large_group_parks_its_welcome_in_the_blob_store() {
             .cloned()
             .collect(),
         uploads: out.uploads.clone(),
+        ..Outgoing::default()
     };
     let staged = alice.groups.stage_rename(&group, "crowd again").unwrap();
     seq.commit(staged).unwrap();
@@ -1463,6 +1467,7 @@ fn a_device_out_of_sync_is_re_added_by_its_identitys_other_device() {
                     .filter(|e| e.to != laptop.id())
                     .collect(),
                 uploads: Vec::new(),
+                ..Outgoing::default()
             },
             &mut [&mut bob, &mut carol],
             &mut blobs,
@@ -2312,6 +2317,7 @@ fn an_old_welcome_is_not_taken_again() {
             id: None,
             envelopes: welcomes,
             uploads: Vec::new(),
+            ..Outgoing::default()
         },
         &mut [&mut dave, &mut erin],
         &mut blobs,
@@ -2383,6 +2389,7 @@ fn a_rejoin_request_needs_the_signature_of_the_device_it_replaces() {
             id: None,
             envelopes: request,
             uploads: Vec::new(),
+            ..Outgoing::default()
         },
         &mut [&mut alice],
         &mut blobs,
@@ -2739,4 +2746,392 @@ fn a_join_request_long_past_is_not_an_answer_any_more() {
         dave.drain(&blobs).as_slice(),
         [GroupEvent::Invited { .. }]
     ));
+}
+
+// --- the group mailbox ------------------------------------------------------------
+
+/// A group's mailbox at the relay: items in the order they were filed.
+#[derive(Default)]
+struct Mailbox {
+    items: Vec<GroupItem>,
+}
+
+impl Mailbox {
+    fn file(&mut self, epoch: u64, data: Vec<u8>) {
+        let seq = self.items.len() as u64 + 1;
+        self.items.push(GroupItem { seq, epoch, data });
+    }
+
+    fn post(&mut self, post: Post) {
+        self.file(post.epoch, post.data);
+    }
+
+    /// What `party` reads, as the relay shows it: from after where it
+    /// stopped, the epochs it can open, up to the first item of a later
+    /// epoch than its own, which waits for the commit before it. The
+    /// events.
+    fn read(
+        &self,
+        party: &mut Party,
+        group: GroupId,
+        blobs: &HashMap<String, Vec<Vec<u8>>>,
+    ) -> Vec<GroupEvent> {
+        let mut events = Vec::new();
+        loop {
+            let watch = party
+                .groups
+                .mailbox_watches()
+                .into_iter()
+                .find(|w| w.group == group)
+                .expect("a mailbox this party reads");
+            let next = self.items.iter().find(|i| {
+                i.seq > watch.since && i.epoch + group::MAILBOX_PAST_EPOCHS >= watch.epoch
+            });
+            let Some(item) = next.filter(|i| i.epoch <= watch.epoch) else {
+                return events;
+            };
+            if let Some(body) = party.groups.open_item(&group, item).unwrap() {
+                let mls = match (&body.mls, &body.blob) {
+                    (Some(mls), _) => mls.clone(),
+                    (None, Some(reference)) => {
+                        Groups::open_parked(reference, &blobs[&reference.blob]).unwrap()
+                    }
+                    _ => unreachable!(),
+                };
+                events.extend(party.groups.receive_item(&body, &mls, now_ms()).unwrap());
+            }
+            party.groups.note_mailbox_read(&group, item.seq).unwrap();
+        }
+    }
+}
+
+fn on_mailbox() -> Party {
+    let mut party = Party::new();
+    party.groups.set_mailbox(true);
+    party
+}
+
+/// Alice makes a group and adds bob and carol, each of whose clients
+/// does or does not use the group mailbox as `mailbox` says.
+fn three_with(
+    mailbox: [bool; 3],
+    seq: &mut Sequencer,
+    blobs: &mut HashMap<String, Vec<Vec<u8>>>,
+) -> (Party, Party, Party, GroupId) {
+    let [mut alice, mut bob, mut carol] = mailbox.map(|on| {
+        let mut party = Party::new();
+        party.groups.set_mailbox(on);
+        party
+    });
+    let created = alice.groups.create("the papers", now_ms()).unwrap();
+    assert_eq!(created.mailbox.is_some(), mailbox[0]);
+    seq.create(created);
+    let group = created.group;
+    let packages = [bob.key_package(), carol.key_package()];
+    let packages = [(&bob, &packages[0]), (&carol, &packages[1])].map(|(p, kp)| {
+        alice
+            .groups
+            .verify_key_package(&p.id(), kp, now_ms())
+            .unwrap()
+    });
+    let staged = alice.groups.stage_add(&group, &packages).unwrap();
+    seq.commit(staged).unwrap();
+    let out = alice.groups.commit_staged(&group, now_ms()).unwrap();
+    assert!(out.post.is_none(), "nobody was there to read it");
+    deliver(out, &mut [&mut bob, &mut carol], blobs);
+    for party in [&mut bob, &mut carol] {
+        assert!(matches!(
+            party.drain(blobs).as_slice(),
+            [GroupEvent::Invited { .. }]
+        ));
+        party.groups.accept_welcome(&group).unwrap();
+    }
+    (alice, bob, carol, group)
+}
+
+fn message_texts(events: &[GroupEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            GroupEvent::Message {
+                content: Content::Text { body, .. },
+                ..
+            } => Some(body.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_group_on_the_mailbox_sends_one_item_and_no_envelopes() {
+    let mut seq = Sequencer::default();
+    let mut blobs = HashMap::new();
+    let mut mailbox = Mailbox::default();
+    let (mut alice, mut bob, mut carol, group) = three_with([true; 3], &mut seq, &mut blobs);
+    let record = alice.groups.get(&group).unwrap();
+    assert!(
+        record.members.iter().all(|m| m.mailbox),
+        "every leaf says so"
+    );
+
+    // Bob writes: one item, and the envelopes held back for if the
+    // mailbox will not take it.
+    let out = bob
+        .groups
+        .send(&group, text("hello all"), None, now_ms())
+        .unwrap();
+    assert!(out.envelopes.is_empty());
+    assert_eq!(out.fallback.len(), 2);
+    let post = out.post.clone().expect("a post");
+    assert_eq!(post.epoch, 1);
+    assert_eq!(
+        group::mailbox_hash(&post.cap),
+        group::mailbox_hash(&bob.groups.mailbox_watches()[0].cap),
+        "filed with the capability of the epoch"
+    );
+    mailbox.post(post);
+    for party in [&mut alice, &mut carol] {
+        let events = mailbox.read(party, group, &blobs);
+        assert_eq!(message_texts(&events), vec!["hello all"]);
+    }
+    assert!(
+        mailbox.read(&mut bob, group, &blobs).is_empty(),
+        "one's own message comes back without a word"
+    );
+
+    // Alice renames the group: the commit goes in with the sequencer's
+    // move, filed under the epoch it leaves, and nothing by envelope.
+    let staged = alice.groups.stage_rename(&group, "the news").unwrap();
+    assert!(staged.mailbox.is_some());
+    let (item, uploads) = alice.groups.take_staged_item(&group).expect("an item");
+    assert!(uploads.is_empty(), "a rename fits inline");
+    seq.commit(staged).unwrap();
+    mailbox.file(staged.epoch, item);
+    let out = alice
+        .groups
+        .commit_staged_with(&group, now_ms(), true)
+        .unwrap();
+    assert!(out.envelopes.is_empty() && out.post.is_none());
+    for party in [&mut bob, &mut carol] {
+        let events = mailbox.read(party, group, &blobs);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                GroupEvent::Changed {
+                    change: Change::Renamed(_),
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert_eq!(party.groups.mailbox_watches()[0].epoch, 2);
+    }
+    assert!(
+        mailbox.read(&mut alice, group, &blobs).is_empty(),
+        "the committer's own commit comes back and is passed over"
+    );
+
+    // Carol's post is refused: its envelopes go instead. Should the post
+    // have gone in after all, the readers see the message once.
+    let out = carol
+        .groups
+        .send(&group, text("by hand"), None, now_ms())
+        .unwrap();
+    let post = out.post.clone().unwrap();
+    deliver(
+        Outgoing {
+            envelopes: out.fallback,
+            ..Outgoing::default()
+        },
+        &mut [&mut alice, &mut bob],
+        &mut blobs,
+    );
+    assert_eq!(message_texts(&alice.drain(&blobs)), vec!["by hand"]);
+    assert_eq!(message_texts(&bob.drain(&blobs)), vec!["by hand"]);
+    mailbox.post(post);
+    assert!(mailbox.read(&mut alice, group, &blobs).is_empty());
+    assert!(mailbox.read(&mut bob, group, &blobs).is_empty());
+}
+
+#[test]
+fn a_mixed_group_reaches_older_members_by_envelope() {
+    let mut seq = Sequencer::default();
+    let mut blobs = HashMap::new();
+    let mut mailbox = Mailbox::default();
+    // Carol's client does not use the mailbox.
+    let (mut alice, mut bob, mut carol, group) =
+        three_with([true, true, false], &mut seq, &mut blobs);
+    assert!(carol.groups.mailbox_watches().is_empty());
+    let out = bob
+        .groups
+        .send(&group, text("hello"), None, now_ms())
+        .unwrap();
+    assert_eq!(
+        out.envelopes.iter().map(|e| e.to).collect::<Vec<_>>(),
+        vec![carol.id()]
+    );
+    assert_eq!(out.fallback.len(), 1);
+    mailbox.post(out.post.clone().unwrap());
+    deliver(out, &mut [&mut alice, &mut carol], &mut blobs);
+    assert_eq!(message_texts(&carol.drain(&blobs)), vec!["hello"]);
+    assert!(alice.drain(&blobs).is_empty(), "alice's copy is the item");
+    assert_eq!(
+        message_texts(&mailbox.read(&mut alice, group, &blobs)),
+        vec!["hello"]
+    );
+
+    // Carol commits as a client before the mailbox did: by envelope to
+    // all, and nothing for the mailbox.
+    let staged = carol.groups.stage_self_update(&group).unwrap();
+    assert!(staged.mailbox.is_none());
+    assert!(carol.groups.take_staged_item(&group).is_none());
+    seq.commit(staged).unwrap();
+    let out = carol.groups.commit_staged(&group, now_ms()).unwrap();
+    assert_eq!(out.envelopes.len(), 2);
+    deliver(out, &mut [&mut alice, &mut bob], &mut blobs);
+    alice.drain(&blobs);
+    bob.drain(&blobs);
+    assert_eq!(alice.groups.mailbox_watches()[0].epoch, 2);
+
+    // Alice's commit, which the relay did not append: the readers get
+    // their envelopes after all.
+    let staged = alice.groups.stage_rename(&group, "renamed").unwrap();
+    assert!(alice.groups.take_staged_item(&group).is_some());
+    seq.commit(staged).unwrap();
+    let out = alice
+        .groups
+        .commit_staged_with(&group, now_ms(), false)
+        .unwrap();
+    let mut to: Vec<UserId> = out.envelopes.iter().map(|e| e.to).collect();
+    to.sort();
+    let mut expected = vec![bob.id(), carol.id()];
+    expected.sort();
+    assert_eq!(to, expected);
+}
+
+#[test]
+fn a_leaf_from_before_the_mailbox_is_refreshed_and_then_read() {
+    let mut seq = Sequencer::default();
+    let mut blobs = HashMap::new();
+    let (mut alice, mut bob, mut carol, group) =
+        three_with([true, true, false], &mut seq, &mut blobs);
+    assert!(carol.groups.self_updates_due(now_ms()).is_empty());
+    // Carol's client takes the mailbox up: its leaf says so at the next
+    // refresh, which is due at once.
+    carol.groups.set_mailbox(true);
+    assert_eq!(carol.groups.self_updates_due(now_ms()), vec![group]);
+    let staged = carol.groups.stage_self_update(&group).unwrap();
+    seq.commit(staged).unwrap();
+    let out = carol.groups.commit_staged(&group, now_ms()).unwrap();
+    deliver(out, &mut [&mut alice, &mut bob], &mut blobs);
+    alice.drain(&blobs);
+    let carol_leaf = alice
+        .groups
+        .get(&group)
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.user == carol.id())
+        .cloned()
+        .unwrap();
+    assert!(carol_leaf.mailbox);
+    let out = alice
+        .groups
+        .send(&group, text("now by item"), None, now_ms())
+        .unwrap();
+    // Bob has not read carol's commit yet, but his leaf already said so.
+    assert!(out.envelopes.is_empty());
+    assert_eq!(out.fallback.len(), 2);
+}
+
+#[test]
+fn an_item_for_another_group_or_from_before_joining_is_not_read() {
+    let mut seq = Sequencer::default();
+    let mut blobs = HashMap::new();
+    let mut mailbox = Mailbox::default();
+    let (mut alice, mut bob, _carol, group) = three_with([true; 3], &mut seq, &mut blobs);
+    let out = alice
+        .groups
+        .send(&group, text("before dave"), None, now_ms())
+        .unwrap();
+    mailbox.post(out.post.unwrap());
+    // Dave joins at epoch 2 and cannot open what was filed at 1.
+    let mut dave = on_mailbox();
+    let kp = alice
+        .groups
+        .verify_key_package(&dave.id(), &dave.key_package(), now_ms())
+        .unwrap();
+    let staged = alice.groups.stage_add(&group, &[kp]).unwrap();
+    let (item, _) = alice.groups.take_staged_item(&group).unwrap();
+    seq.commit(staged).unwrap();
+    mailbox.file(staged.epoch, item);
+    let out = alice
+        .groups
+        .commit_staged_with(&group, now_ms(), true)
+        .unwrap();
+    deliver(out, &mut [&mut dave], &mut blobs);
+    assert!(matches!(
+        dave.drain(&blobs).as_slice(),
+        [GroupEvent::Invited { .. }]
+    ));
+    dave.groups.accept_welcome(&group).unwrap();
+    assert!(mailbox.read(&mut dave, group, &blobs).is_empty());
+    assert_eq!(
+        message_texts(&mailbox.read(&mut bob, group, &blobs)),
+        vec!["before dave"]
+    );
+    // An item opens only in the group and at the epoch it was filed
+    // under: moved to another group, or another epoch, it does not.
+    let (mut erin, ..) = three_with([true; 3], &mut seq, &mut blobs);
+    let elsewhere = erin.groups.mailbox_watches()[0].group;
+    let item = mailbox.items[0].clone();
+    assert!(erin.groups.open_item(&elsewhere, &item).is_err());
+    let moved = GroupItem {
+        epoch: item.epoch + 1,
+        ..item
+    };
+    assert!(bob.groups.open_item(&group, &moved).is_err());
+}
+
+#[test]
+fn a_change_from_ahead_in_the_mailbox_is_dropped_not_held() {
+    let mut seq = Sequencer::default();
+    let mut blobs = HashMap::new();
+    let (mut alice, mut bob, _carol, group) = three_with([true; 3], &mut seq, &mut blobs);
+    // Alice commits twice; bob has read neither.
+    let mut commits = Vec::new();
+    for name in ["one", "two"] {
+        let staged = alice.groups.stage_rename(&group, name).unwrap();
+        let (data, _) = alice.groups.take_staged_item(&group).unwrap();
+        let item = GroupItem {
+            seq: 0,
+            epoch: staged.epoch,
+            data,
+        };
+        let body = alice.groups.open_item(&group, &item).unwrap().unwrap();
+        seq.commit(staged).unwrap();
+        alice
+            .groups
+            .commit_staged_with(&group, now_ms(), true)
+            .unwrap();
+        let mls = body.mls.clone().unwrap();
+        commits.push((body, mls));
+    }
+    // The second, handed over first as if a member had sealed it under
+    // the epoch bob is in: dropped, nothing kept, and the sequencer is
+    // to be asked.
+    let (body, mls) = &commits[1];
+    let events = bob.groups.receive_item(body, mls, now_ms()).unwrap();
+    assert!(
+        matches!(events.as_slice(), [GroupEvent::Refused { .. }]),
+        "{events:?}"
+    );
+    let record = bob.groups.file.groups.get(&group).unwrap();
+    assert!(record.held.is_empty());
+    assert!(record.ahead_seen_ms.is_some());
+    // In order, both apply: the dropped one was not taken as read.
+    for (body, mls) in &commits {
+        bob.groups.receive_item(body, mls, now_ms()).unwrap();
+    }
+    assert_eq!(bob.groups.mailbox_watches()[0].epoch, 3);
 }

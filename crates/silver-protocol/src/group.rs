@@ -5,11 +5,14 @@
 //! (`v: 5`) that carries one MLS message to one member inside the ordinary
 //! sealed envelope, the plaintext an application message holds, the two
 //! private-use MLS extensions Silver puts in every group and every leaf, the
-//! proofs behind invite links, and the labels the relay-side epoch sequencer
-//! is keyed by. `docs/PROTOCOL.md` section 13 is the specification;
+//! proofs behind invite links, the labels the relay-side epoch sequencer
+//! is keyed by, and the sealed items of the group mailbox (section 13.11).
+//! `docs/PROTOCOL.md` section 13 is the specification;
 //! `docs/design/groups.md` the reasoning.
 
 use crate::rng::OsRng;
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, KeyInit, Mac};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -87,9 +90,32 @@ pub const EXTENSION_DEVICE: u16 = 0xF002;
 /// in application messages. A client sends one of those to a group only
 /// when every leaf in the tree declares this.
 pub const EXTENSION_EVERYDAY: u16 = 0xF003;
+/// Declared in the capabilities of every key package and leaf from 1.1.0
+/// and never carried as an extension, like [`EXTENSION_EVERYDAY`]: a leaf
+/// that declares it reads the group mailbox (section 13.11), so a sender
+/// posts a message there once rather than sealing it to that leaf.
+pub const EXTENSION_MAILBOX: u16 = 0xF004;
 /// The MLS exporter label of the token a committer shows the relay's
 /// epoch sequencer; the context is the group id, the length 32.
 pub const SEQUENCER_LABEL: &str = "silver-messenger/v1/group-sequencer";
+/// The MLS exporter label of the capability that opens the group mailbox
+/// for one epoch (section 13.11); the context is the group id, the length
+/// 32. Its own label, so it says nothing of the sequencer's token.
+pub const MAILBOX_LABEL: &str = "silver-messenger/v1/group-mailbox";
+/// The MLS exporter label of the key the items of one epoch are sealed
+/// under. The relay is shown the capability and never this.
+pub const MAILBOX_KEY_LABEL: &str = "silver-messenger/v1/group-mailbox-key";
+/// Domain of an item's associated data ([`seal_item`]).
+pub const MAILBOX_ITEM_DOMAIN: &[u8] = b"silver-messenger/v1/group-mailbox-item";
+/// Epochs before the current one whose capability still posts, and whose
+/// items a reader at the current one is still shown: application
+/// messages decrypt for three epochs after the one they were sent in.
+pub const MAILBOX_PAST_EPOCHS: u64 = 3;
+/// The random nonce at the front of an item.
+pub const ITEM_NONCE_BYTES: usize = 24;
+/// Largest item: the nonce, a padded body of at most [`MAX_BODY_BYTES`],
+/// and the tag.
+pub const MAX_ITEM_BYTES: usize = ITEM_NONCE_BYTES + MAX_BODY_BYTES + 16;
 /// Domain of the key an invite link carries, derived from the group's
 /// invite key.
 pub const INVITE_LINK_DOMAIN: &[u8] = b"silver-messenger/v1/group-invite";
@@ -673,6 +699,95 @@ pub fn token_hash(token: &[u8; 32]) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
+/// What the relay stores of a mailbox capability: its SHA-256, as for a
+/// sequencer token.
+pub fn mailbox_hash(cap: &[u8; 32]) -> [u8; 32] {
+    Sha256::digest(cap).into()
+}
+
+/// The associated data of an item: the domain, the group and the epoch
+/// the relay files it under, so it can be moved to neither another group
+/// nor another epoch.
+fn item_aad(group: &GroupId, epoch: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(MAILBOX_ITEM_DOMAIN.len() + 40);
+    aad.extend_from_slice(MAILBOX_ITEM_DOMAIN);
+    aad.extend_from_slice(group.as_bytes());
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+/// Seal an encoded group body (already padded, [`crate::Body::encode`])
+/// as an item of the group mailbox at `epoch`, under that epoch's
+/// mailbox key (section 13.11):
+/// `nonce (24) || XChaCha20-Poly1305(key, nonce, aad, body)`.
+pub fn seal_item(
+    key: &[u8; 32],
+    group: &GroupId,
+    epoch: u64,
+    body: &[u8],
+) -> Result<Vec<u8>, ProtocolError> {
+    let mut nonce = [0u8; ITEM_NONCE_BYTES];
+    OsRng.fill_bytes(&mut nonce);
+    seal_item_with_nonce(key, &nonce, group, epoch, body)
+}
+
+/// [`seal_item`] under a chosen nonce, for test vectors.
+pub fn seal_item_with_nonce(
+    key: &[u8; 32],
+    nonce: &[u8; ITEM_NONCE_BYTES],
+    group: &GroupId,
+    epoch: u64,
+    body: &[u8],
+) -> Result<Vec<u8>, ProtocolError> {
+    if body.is_empty() || body.len() > MAX_BODY_BYTES {
+        return Err(ProtocolError::TooLarge(body.len()));
+    }
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let sealed = cipher
+        .encrypt(
+            &XNonce::try_from(&nonce[..]).expect("a 24-byte nonce"),
+            Payload {
+                msg: body,
+                aad: &item_aad(group, epoch),
+            },
+        )
+        .map_err(|_| ProtocolError::Malformed("group mailbox item: cannot seal".into()))?;
+    let mut item = Vec::with_capacity(ITEM_NONCE_BYTES + sealed.len());
+    item.extend_from_slice(nonce);
+    item.extend_from_slice(&sealed);
+    Ok(item)
+}
+
+/// Open an item the relay filed under `epoch` of `group`: the encoded
+/// body, for [`crate::Body::decode`]. Fails on anything not sealed under
+/// `key` for exactly that group and epoch.
+pub fn open_item(
+    key: &[u8; 32],
+    group: &GroupId,
+    epoch: u64,
+    item: &[u8],
+) -> Result<Vec<u8>, ProtocolError> {
+    if item.len() > MAX_ITEM_BYTES {
+        return Err(ProtocolError::TooLarge(item.len()));
+    }
+    if item.len() <= ITEM_NONCE_BYTES + 16 {
+        return Err(ProtocolError::Malformed(
+            "group mailbox item: too short".into(),
+        ));
+    }
+    let (nonce, sealed) = item.split_at(ITEM_NONCE_BYTES);
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(
+            &XNonce::try_from(nonce).expect("a 24-byte nonce"),
+            Payload {
+                msg: sealed,
+                aad: &item_aad(group, epoch),
+            },
+        )
+        .map_err(|_| ProtocolError::DecryptFailed)
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -692,6 +807,36 @@ mod tests {
         let group = SilverGroup::new("Team\u{202E}", alice, 1);
         assert!(group.is_ok(), "the reader's rule is looser");
     }
+    #[test]
+    fn a_mailbox_item_opens_only_where_it_was_filed() {
+        let key = [7u8; 32];
+        let group = GroupId([1; 32]);
+        let body = crate::Body::Group(GroupBody::inline(group, GroupKind::Message, vec![9; 30]))
+            .encode()
+            .unwrap();
+        let item = seal_item(&key, &group, 4, &body).unwrap();
+        assert_eq!(item.len(), ITEM_NONCE_BYTES + body.len() + 16);
+        assert_eq!(open_item(&key, &group, 4, &item).unwrap(), body);
+        // Not under another epoch, another group or another key, and not
+        // with a byte changed.
+        assert!(open_item(&key, &group, 5, &item).is_err());
+        assert!(open_item(&key, &GroupId([2; 32]), 4, &item).is_err());
+        assert!(open_item(&[8; 32], &group, 4, &item).is_err());
+        let mut bent = item.clone();
+        bent[30] ^= 1;
+        assert!(open_item(&key, &group, 4, &bent).is_err());
+        // Two items of the same body do not look alike.
+        assert_ne!(item, seal_item(&key, &group, 4, &body).unwrap());
+        assert!(open_item(&key, &group, 4, &item[..ITEM_NONCE_BYTES + 16]).is_err());
+        assert!(open_item(&key, &group, 4, &vec![0; MAX_ITEM_BYTES + 1]).is_err());
+        assert!(seal_item(&key, &group, 4, &[]).is_err());
+        assert!(seal_item(&key, &group, 4, &vec![b' '; MAX_BODY_BYTES + 1]).is_err());
+        // The padded body is what is sealed, so items come in 160-byte
+        // steps as bodies do.
+        assert_eq!(body.len() % crate::envelope::PAD_BLOCK, 0);
+        assert_ne!(mailbox_hash(&key), key);
+    }
+
     /// As for a user id: the length before the quadratic decoding.
     #[test]
     fn an_overlong_group_id_costs_nothing_to_refuse() {

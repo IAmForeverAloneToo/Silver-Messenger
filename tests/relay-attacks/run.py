@@ -229,6 +229,49 @@ def subscribe_floods_are_throttled(relay):
     assert limited >= 25, f"only {limited} of 40 subscribe frames refused"
 
 
+def group_mailbox_fetches_are_throttled(relay):
+    """Each group_fetch costs the relay a capability check against the
+    store, and a connection that asks for made-up groups pays for it from
+    its own fetch budget: a burst, then a few a second."""
+    w = WS(relay.port)
+    w.recv()
+    answered, limited = 0, 0
+    for _ in range(400):
+        w.send({"type": "group_fetch", "group": b64(), "epoch": 0, "cap": b64(), "since": 0})
+        reply = w.recv()
+        assert reply.get("type") == "group_fetch_rejected", reply
+        if reply.get("code") == "rate_limited":
+            limited += 1
+        else:
+            answered += 1
+    assert answered <= 300, f"{answered} of 400 fetches looked up at once"
+    assert limited >= 100, f"only {limited} of 400 fetches refused"
+
+
+def group_mailbox_posts_need_the_capability_and_a_budget(relay):
+    """Anyone can name a group; only a member holds its epoch's capability,
+    and guessing at it costs a send each. Nothing is filed."""
+    w = WS(relay.port)
+    w.recv()
+    group = b64()
+    w.send({"type": "group_create", "group": group, "epoch": 0, "next": b64(), "mailbox": b64()})
+    assert w.recv().get("type") == "group_state"
+    refused, limited = 0, 0
+    for i in range(80):
+        w.send({"type": "group_post", "group": group, "epoch": 0, "cap": b64(),
+                "id": f"p{i}", "data": b64(24 + 160 + 16)})
+        reply = w.recv()
+        assert reply.get("type") == "group_post_rejected", reply
+        if reply.get("code") == "rate_limited":
+            limited += 1
+        else:
+            assert reply.get("code") == "forbidden", reply
+            refused += 1
+    assert refused <= 35, f"{refused} guesses at the capability checked against a limit of 30 a minute"
+    assert limited > 0, "guessing went on without limit"
+    assert relay.metric("silver_relay_group_items") == 0
+
+
 RELAY_ARGS = {
     address_creations_are_capped_across_reconnects: ("--address-creations-per-hour", "5"),
 }
@@ -241,6 +284,8 @@ ATTACKS = [
     forwarded_for_is_not_believed_by_default,
     address_creations_are_capped_across_reconnects,
     subscribe_floods_are_throttled,
+    group_mailbox_fetches_are_throttled,
+    group_mailbox_posts_need_the_capability_and_a_budget,
 ]
 
 

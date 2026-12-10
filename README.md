@@ -516,8 +516,9 @@ against, and what it does not, is in
   declares an identity dead with a certificate pre-signed on first run
   and kept in the backup, so a lost key can still be retired.
 * **Groups on MLS.** A group is an MLS group (RFC 9420) on a hybrid
-  post-quantum suite; each message is one MLS ciphertext sealed to
-  every member, so the relay sees envelopes to people and no group, and
+  post-quantum suite; each message is one MLS ciphertext, filed once in
+  the group's mailbox on the relay, which only the members can open or
+  read, or sealed to each member whose client is older, and the relay
   keeps no membership list. Admins add and remove, every member checks
   every change, and group messages are signed inside MLS, so they are
   not deniable.

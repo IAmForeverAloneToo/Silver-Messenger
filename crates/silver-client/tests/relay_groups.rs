@@ -267,7 +267,11 @@ async fn the_sequencer_serves_any_connection_and_orders_commits() {
     let (url, _state) = start(Policy::default()).await;
     let group = GroupId([7; 32]);
     let (t0, t1, t2) = ([10u8; 32], [11u8; 32], [12u8; 32]);
-    let state_at = |epoch| ServerFrame::GroupState { group, epoch };
+    let state_at = |epoch| ServerFrame::GroupState {
+        group,
+        epoch,
+        seq: None,
+    };
     let rejected = |code, epoch| ServerFrame::GroupRejected { group, code, epoch };
 
     // Anonymous: create, idempotently; refuse other values.
@@ -276,6 +280,7 @@ async fn the_sequencer_serves_any_connection_and_orders_commits() {
         group,
         epoch: 0,
         next: token_hash(&t0),
+        mailbox: None,
     };
     assert_eq!(ask(&mut ws, &create).await, state_at(0));
     assert_eq!(ask(&mut ws, &create).await, state_at(0));
@@ -283,6 +288,7 @@ async fn the_sequencer_serves_any_connection_and_orders_commits() {
         group,
         epoch: 1,
         next: token_hash(&t0),
+        mailbox: None,
     };
     assert_eq!(
         ask(&mut ws, &other).await,
@@ -294,6 +300,8 @@ async fn the_sequencer_serves_any_connection_and_orders_commits() {
         epoch,
         token,
         next: token_hash(&next),
+        mailbox: None,
+        data: None,
     };
     assert_eq!(
         ask(&mut ws, &commit(1, t0, t1)).await,
@@ -315,6 +323,8 @@ async fn the_sequencer_serves_any_connection_and_orders_commits() {
         epoch: 0,
         token: t0,
         next: token_hash(&t1),
+        mailbox: None,
+        data: None,
     };
     assert_eq!(
         ask(&mut ws, &unknown).await,
@@ -342,6 +352,7 @@ async fn the_number_of_groups_is_capped() {
         group: GroupId([n; 32]),
         epoch: 0,
         next: [0; 32],
+        mailbox: None,
     };
     assert!(matches!(
         ask(&mut ws, &create(1)).await,
@@ -360,4 +371,249 @@ async fn the_number_of_groups_is_capped() {
         ask(&mut ws, &create(1)).await,
         ServerFrame::GroupState { .. }
     ));
+}
+
+// --- the group mailbox (section 13.11) -----------------------------------------
+
+fn cap(epoch: u64) -> [u8; 32] {
+    [epoch as u8 + 100; 32]
+}
+
+/// Nothing arrives on `ws` for a while.
+async fn quiet(ws: &mut Ws) {
+    if let Ok(Some(Ok(Message::Text(text)))) =
+        tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+    {
+        panic!("nothing was due, got {text}");
+    }
+}
+
+fn items_of(frame: ServerFrame) -> (u64, Vec<(u64, Vec<u8>)>, u64) {
+    let ServerFrame::GroupItems {
+        epoch,
+        items,
+        stands,
+        ..
+    } = frame
+    else {
+        panic!("expected items, got {frame:?}");
+    };
+    (
+        epoch,
+        items.into_iter().map(|i| (i.epoch, i.data)).collect(),
+        stands,
+    )
+}
+
+/// A sealed item's worth of bytes: a nonce, one padded step, a tag.
+fn item(n: u8) -> Vec<u8> {
+    vec![n; 24 + 160 + 16]
+}
+
+#[tokio::test]
+async fn a_group_mailbox_is_read_in_commit_order_and_pushed_as_it_fills() {
+    let (url, state) = start(Policy::default()).await;
+    let group = GroupId([21; 32]);
+    let (t0, t1) = ([10u8; 32], [11u8; 32]);
+    let mut poster = anonymous(&url).await;
+    let mut reader = anonymous(&url).await;
+    assert!(matches!(
+        ask(
+            &mut poster,
+            &ClientFrame::GroupCreate {
+                group,
+                epoch: 0,
+                next: token_hash(&t0),
+                mailbox: Some(silver_protocol::group::mailbox_hash(&cap(0))),
+            }
+        )
+        .await,
+        ServerFrame::GroupState { epoch: 0, .. }
+    ));
+    let post = |epoch: u64, cap: [u8; 32], id: &str, data: Vec<u8>| ClientFrame::GroupPost {
+        group,
+        epoch,
+        cap,
+        id: id.into(),
+        data,
+    };
+    let fetch = |epoch: u64, cap: [u8; 32], since: u64| ClientFrame::GroupFetch {
+        group,
+        epoch,
+        cap,
+        since,
+    };
+
+    // A stranger's guess at the capability is refused either way.
+    assert!(matches!(
+        ask(&mut poster, &post(0, [1; 32], "p0", item(0))).await,
+        ServerFrame::GroupPostRejected {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert!(matches!(
+        ask(&mut reader, &fetch(0, [1; 32], 0)).await,
+        ServerFrame::GroupFetchRejected {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    // A post the relay cannot hold as an item is refused before anything.
+    assert!(matches!(
+        ask(&mut poster, &post(0, cap(0), "p1", vec![1; 10])).await,
+        ServerFrame::GroupPostRejected {
+            code: ErrorCode::TooLarge,
+            ..
+        }
+    ));
+
+    let ServerFrame::GroupPosted { id, seq: first, .. } =
+        ask(&mut poster, &post(0, cap(0), "p2", item(2))).await
+    else {
+        panic!("the post was refused");
+    };
+    assert_eq!(id, "p2");
+    // The reader gets what is there, and then what arrives.
+    assert_eq!(
+        items_of(ask(&mut reader, &fetch(0, cap(0), 0)).await),
+        (0, vec![(0, item(2))], 0)
+    );
+    assert!(matches!(
+        ask(&mut poster, &post(0, cap(0), "p3", item(3))).await,
+        ServerFrame::GroupPosted { seq, .. } if seq > first
+    ));
+    assert_eq!(
+        items_of(next(&mut reader).await.unwrap()),
+        (0, vec![(0, item(3))], 0)
+    );
+
+    // A commit with its item, on an authenticated connection this time.
+    let (mut member_ws, _) = member(&url).await;
+    let reply = ask(
+        &mut member_ws,
+        &ClientFrame::GroupCommit {
+            group,
+            epoch: 0,
+            token: t0,
+            next: token_hash(&t1),
+            mailbox: Some(silver_protocol::group::mailbox_hash(&cap(1))),
+            data: Some(item(4)),
+        },
+    )
+    .await;
+    let ServerFrame::GroupState {
+        epoch: 1,
+        seq: Some(_),
+        ..
+    } = reply
+    else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(
+        items_of(next(&mut reader).await.unwrap()),
+        (0, vec![(0, item(4))], 1),
+        "the commit reaches a reader of the epoch it leaves"
+    );
+    // What is said at epoch 1 waits for the reader to get there.
+    assert!(matches!(
+        ask(&mut poster, &post(1, cap(1), "p5", item(5))).await,
+        ServerFrame::GroupPosted { .. }
+    ));
+    quiet(&mut reader).await;
+    // A late word at epoch 0 is filed after it, so it waits too.
+    assert!(matches!(
+        ask(&mut poster, &post(0, cap(0), "p6", item(6))).await,
+        ServerFrame::GroupPosted { .. }
+    ));
+    quiet(&mut reader).await;
+    let (epoch, items, stands) = items_of(ask(&mut reader, &fetch(1, cap(1), 0)).await);
+    assert_eq!((epoch, stands), (1, 1));
+    assert_eq!(
+        items,
+        vec![
+            (0, item(2)),
+            (0, item(3)),
+            (0, item(4)),
+            (1, item(5)),
+            (0, item(6))
+        ]
+    );
+    let stats = state.store().stats().unwrap();
+    assert_eq!((stats.group_mailboxes, stats.group_items), (1, 5));
+}
+
+#[tokio::test]
+async fn a_relay_without_group_mailboxes_says_so_and_sequences_as_before() {
+    let (url, state) = start(Policy {
+        group_mailbox: false,
+        ..Policy::default()
+    })
+    .await;
+    let (mut ws, _) = member(&url).await;
+    let mut anon = anonymous(&url).await;
+    let group = GroupId([22; 32]);
+    let t0 = [10u8; 32];
+    assert!(matches!(
+        ask(
+            &mut anon,
+            &ClientFrame::GroupCreate {
+                group,
+                epoch: 0,
+                next: token_hash(&t0),
+                mailbox: Some(silver_protocol::group::mailbox_hash(&cap(0))),
+            }
+        )
+        .await,
+        ServerFrame::GroupState { epoch: 0, .. }
+    ));
+    let reply = ask(
+        &mut anon,
+        &ClientFrame::GroupCommit {
+            group,
+            epoch: 0,
+            token: t0,
+            next: token_hash(&[11; 32]),
+            mailbox: Some(silver_protocol::group::mailbox_hash(&cap(1))),
+            data: Some(item(1)),
+        },
+    )
+    .await;
+    assert_eq!(
+        reply,
+        ServerFrame::GroupState {
+            group,
+            epoch: 1,
+            seq: None
+        },
+        "moved on, and nothing filed"
+    );
+    assert!(matches!(
+        ask(
+            &mut ws,
+            &ClientFrame::GroupPost {
+                group,
+                epoch: 1,
+                cap: cap(1),
+                id: "p".into(),
+                data: item(2),
+            }
+        )
+        .await,
+        ServerFrame::GroupPostRejected {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    assert_eq!(state.store().stats().unwrap().group_items, 0);
+}
+
+#[tokio::test]
+async fn the_relay_advertises_group_mailboxes() {
+    let (url, _state) = start(Policy::default()).await;
+    let mut ws = open(&url).await;
+    let ServerFrame::AuthOk { features, .. } = login(&mut ws, &Identity::generate()).await else {
+        panic!("no auth_ok");
+    };
+    assert!(features.iter().any(|f| f == feature::GROUP_MAILBOX));
 }

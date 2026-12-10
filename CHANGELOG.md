@@ -49,6 +49,40 @@ The releases, newest first; each version links to its entry.
 | [0.2.0](#020---2026-09-04) | 2026-09-04 | Phase 2: the trust model completed |
 | [0.1.0](#010---2026-09-04) | 2026-09-04 | First tagged release |
 
+## Unreleased
+
+Group messages go into one mailbox per group on the relay, read by the
+members with a capability only they can compute, so the relay no
+longer holds who is in each group.
+
+**Upgrading.** The relay keeps group mailboxes in tables of their own,
+made at its first start; the schema stays at 3. Its backups move to
+format 4, which carries them: an older relay refuses to restore one,
+and this one still restores formats 1 to 3. A relay rolled back to an
+older version leaves the group items where it cannot reach them, and
+clients go back to sealing group messages to every member. Clients move
+over one member at a time: a member whose client is older is sent
+envelopes as before.
+
+### Added
+
+- Group mailboxes (`docs/PROTOCOL.md` section 13.11,
+  `docs/design/addresses.md` section 5): a group message is sealed once
+  more under a key from the epoch's MLS exporter, padded, and filed in
+  the group's mailbox, which is opened per epoch by a capability the
+  relay keeps only a hash of. Commits are filed by the epoch sequencer
+  in the step that takes them, so members read them strictly in order
+  and nothing from the mailbox is held for a later epoch. Reading and
+  posting go on the anonymous connection. A refused post falls back to
+  envelopes, and a message that arrives both ways is read once. New
+  relay feature `group_mailbox` with the frames `group_post` and
+  `group_fetch`, optional `mailbox` and `data` fields on the sequencer
+  frames, MLS leaf capability `0xF004`, relay settings
+  `--no-group-mailbox`, `--max-group-items` and
+  `--max-group-mailbox-mib`, metrics for them, a test vector and two
+  relay attack tests. Additive under protocol section 15.1: older
+  clients and relays go on as before, and Tor stays optional.
+
 ## 1.0.0 - 2026-12-10
 
 The first stable release. Protocol v4 is frozen: what a 1.x release may

@@ -273,7 +273,8 @@ and with the database engine's cache. A relay under its default cap of
 
 **Disk.** The database holds queued messages until they are acknowledged
 or expire (30 days by default; at most 1000 messages or 32 MiB per
-recipient, and 500 or 8 MiB per mailbox address), encrypted files on deposit (1 GiB in total by default,
+recipient, 500 or 8 MiB per mailbox address, and 10 000 items or
+64 MiB per group mailbox), encrypted files on deposit (1 GiB in total by default,
 expiring with the messages), and a few kilobytes per identity. Plan for
 the file cap plus the mailbox caps of your active users, and as much
 again for backups on the same disk. The database file does not shrink
@@ -316,12 +317,14 @@ capitals with `SILVER_RELAY_` in front: `--max-connections` is
 | `--address-creations-per-hour` | 200 per address | Private mailbox addresses one client address may make; 0 turns addresses off | A shared address (a NAT, a Tor exit) where many people make them at once; 0 if you will not keep them |
 | `--max-addresses` | 1000000 | Mailbox addresses kept in total; 0 for no cap | A small relay: a few per contact per user |
 | `--max-address-messages`, `--max-address-mib` | 500, 8 | What one mailbox address may hold; 0 for no cap on either | Users who are offline for long stretches |
+| `--no-group-mailbox` | off | Group mailboxes; without them every group message goes to every member, and the relay sees who is in each group | Only to take the feature away; clients fall back to envelopes on their own |
+| `--max-group-items`, `--max-group-mailbox-mib` | 10000, 64 | What one group's mailbox holds, the oldest items dropped to make room; 0 for no cap on either | Very busy groups whose members are away for long |
 | `--max-groups` | 100000 | Groups with a live epoch sequencer entry; 0 for no cap | Rarely: a group costs the relay almost nothing, so this guards against a loop making entries rather than sizing anything |
 | `--trusted-proxy` | none | Whose `X-Forwarded-For` names the client | A TLS front on this host that writes the header: `127.0.0.1,::1`; never Tor |
 | `--allow-unbound-auth` | off | Accept the older login, which signs the challenge without the relay's name and is worth the same at any relay | Only while clients older than 0.6.0 remain; the relay says at start what allowing it costs |
 | `--host` | the ACME domains and the names in `--tls-cert` | The names clients reach this relay by, which a bound login must name | A TLS front, an onion address, or an address clients use literally |
 
-Four of them in more detail:
+Five of them in more detail:
 
 - `--log-entries-per-user-per-hour` is where the transparency log's
   growth is bounded: the log is append-only and kept for good, and a
@@ -339,6 +342,16 @@ Four of them in more detail:
   what it holds, and a client blocking a contact deletes the address it
   gave them. With 0, the relay stops offering them; those already made
   keep being delivered to until they go unused.
+- Group mailboxes (protocol section 13.11) work like mailbox
+  addresses for groups: each group has one, opened per epoch by a
+  capability only its members can compute, and a message goes into it
+  once instead of to every member, so your database no longer holds
+  each group's recipient list. Items count against
+  `--mailbox-storage-mib` with the rest of the mail, expire after
+  `--message-ttl-days`, and go with the group's sequencer entry.
+  `--no-group-mailbox` takes the feature away; clients then go back to
+  envelopes, a member who was away past what a group's mailbox holds
+  rejoins the group, and items already filed stay until they expire.
 - `--host` matters because without the name, a login collected by
   another relay under that name is taken here (protocol section 7.1).
   The relay says at start which names it takes, or that it knows none.
@@ -404,6 +417,8 @@ say:
 | `silver_relay_group_commits_total`, `silver_relay_group_rejections_total` | Group commits the sequencer accepted and refused |
 | `silver_relay_devices`, `silver_relay_device_revocations_total` | Linked devices, and device revocations held |
 | `silver_relay_mailbox_addresses`, `silver_relay_mailbox_addresses_limit`, `silver_relay_mailbox_addresses_read` | Private mailbox addresses kept against the cap, and how many a connection is reading now |
+| `silver_relay_group_mailboxes`, `silver_relay_group_items`, `silver_relay_group_item_bytes`, `silver_relay_group_mailboxes_read` | Group mailboxes with items, the items and their bytes (part of `--mailbox-storage-mib`), groups being read now |
+| `silver_relay_group_posts_total`, `silver_relay_group_posts_refused_total` | Items filed in group mailboxes, commits among them, and posts refused |
 | `silver_relay_certificate_expiry_seconds`, `silver_relay_acme_failures_total` | When the served certificate expires (0 while there is none), and renewals that failed |
 
 Reading them:

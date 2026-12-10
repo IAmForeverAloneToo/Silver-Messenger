@@ -11,14 +11,15 @@ use silver_protocol::device::{Provision, Sync};
 use silver_protocol::envelope::capability;
 use silver_protocol::group::{GroupBody, GroupId};
 use silver_protocol::wire::{
-    AddressProof, ClientFrame, ErrorCode, KeyPackageDeposit, MAX_SUBSCRIBE_BATCH, ServerFrame,
-    auth_signature, auth_signature_bound, feature, url_host,
+    AddressProof, ClientFrame, ErrorCode, GroupItem, KeyPackageDeposit, MAX_SUBSCRIBE_BATCH,
+    ServerFrame, auth_signature, auth_signature_bound, feature, url_host,
 };
 
 use crate::CAPABILITIES;
 use crate::addresses::{Mine, SharedAddresses, State as AddressState};
 use crate::devices::{SharedDevices, Spread, spread_of};
 use crate::files::{self, FileInfo};
+use crate::groups::{MailboxWatch, Post};
 use crate::linking::{DeviceLink, Provisioning};
 use crate::outbox::Outbox;
 use crate::proxy::Proxy;
@@ -164,6 +165,26 @@ pub enum ClientEvent {
         id: String,
         body: Box<GroupBody>,
     },
+    /// Items from a group mailbox this client reads (`docs/PROTOCOL.md`
+    /// section 13.11), read as a member at `epoch`, in the order the
+    /// relay filed them; for [`crate::groups::Groups::open_item`].
+    /// `stands` is the epoch the group's sequencer stands at.
+    GroupItems {
+        group: GroupId,
+        epoch: u64,
+        items: Vec<GroupItem>,
+        stands: u64,
+    },
+    /// The relay will not let this client read `group`'s mailbox as a
+    /// member at `epoch`: with `NotFound`, it holds no capability for that
+    /// epoch, which a member can fill in (`GroupCreate`'s `mailbox`).
+    /// The mailbox is not read again until it is asked for afresh.
+    GroupFetchRefused {
+        group: GroupId,
+        epoch: u64,
+        code: ErrorCode,
+        message: String,
+    },
     /// One of this account's own devices said something (`docs/PROTOCOL.md`
     /// section 14): a copy of what it sent or received, what it showed, a
     /// change to the contact list, or the device list. Raised only for a
@@ -204,6 +225,19 @@ pub struct Lookup {
 pub struct KeyPackageStatus {
     pub remaining: u32,
     pub consumed: Vec<[u8; 32]>,
+}
+
+/// What the relay said about an item posted to a group mailbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostAnswer {
+    /// Filed at this position.
+    Posted(u64),
+    /// Refused; `epoch` is where the group stands, for `Stale`.
+    Refused {
+        code: ErrorCode,
+        epoch: Option<u64>,
+        message: String,
+    },
 }
 
 /// What the relay's group sequencer answered.
@@ -360,7 +394,21 @@ enum Command {
     Sequencer {
         group: GroupId,
         frame: Box<ClientFrame>,
-        reply: oneshot::Sender<Result<SequencerAnswer, ClientError>>,
+        reply: oneshot::Sender<Result<(SequencerAnswer, Option<u64>), ClientError>>,
+    },
+    /// A `GroupPost`, on the anonymous connection when it is up.
+    GroupPost {
+        post: Box<Post>,
+        reply: oneshot::Sender<Result<PostAnswer, ClientError>>,
+    },
+    /// Read a group mailbox from now on, at this epoch; replaces what it
+    /// was read as before. Kept across connections.
+    GroupWatch {
+        watch: MailboxWatch,
+    },
+    /// Stop reading a group mailbox (on the next connection).
+    GroupUnwatch {
+        group: GroupId,
     },
     Shutdown,
 }
@@ -990,20 +1038,32 @@ impl Client {
             .map_err(|_| ClientError::NotConnected)?
     }
 
-    /// Register a group with the relay's sequencer.
+    /// Whether the relay keeps group mailboxes (`docs/PROTOCOL.md`
+    /// section 13.11).
+    pub fn relay_keeps_group_mailboxes(&self) -> bool {
+        self.relay_supports(feature::GROUP_MAILBOX)
+    }
+
+    /// Register a group with the relay's sequencer, or fill in the group
+    /// mailbox capability of the epoch it stands at.
     pub async fn group_create(
         &self,
         created: crate::groups::Created,
     ) -> Result<SequencerAnswer, ClientError> {
+        let mailbox = created
+            .mailbox
+            .filter(|_| self.relay_keeps_group_mailboxes());
         self.sequencer(
             created.group,
             ClientFrame::GroupCreate {
                 group: created.group,
                 epoch: created.epoch,
                 next: created.next,
+                mailbox,
             },
         )
         .await
+        .map(|(answer, _)| answer)
     }
 
     /// Ask the relay's sequencer to move a group on for a staged commit.
@@ -1011,6 +1071,23 @@ impl Client {
         &self,
         staged: crate::groups::Staged,
     ) -> Result<SequencerAnswer, ClientError> {
+        self.group_commit_with(staged, None)
+            .await
+            .map(|(answer, _)| answer)
+    }
+
+    /// [`Client::group_commit`] with the commit as an item of the group
+    /// mailbox, `item` ([`crate::groups::Groups::take_staged_item`]), for
+    /// the relay to append as it moves the sequencer on. The position it
+    /// was filed at comes back with the answer; none when the relay did
+    /// not append it, and the members who read the mailbox then need
+    /// their envelopes.
+    pub async fn group_commit_with(
+        &self,
+        staged: crate::groups::Staged,
+        item: Option<Vec<u8>>,
+    ) -> Result<(SequencerAnswer, Option<u64>), ClientError> {
+        let keeps = self.relay_keeps_group_mailboxes();
         self.sequencer(
             staged.group,
             ClientFrame::GroupCommit {
@@ -1018,16 +1095,60 @@ impl Client {
                 epoch: staged.epoch,
                 token: staged.token,
                 next: staged.next,
+                mailbox: staged.mailbox.filter(|_| keeps),
+                data: item.filter(|_| keeps),
             },
         )
         .await
+    }
+
+    /// Post an item to a group mailbox.
+    pub async fn group_post(&self, post: Post) -> Result<PostAnswer, ClientError> {
+        if !self.relay_keeps_group_mailboxes() {
+            return Err(ClientError::Relay(
+                "the relay keeps no group mailboxes".into(),
+            ));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::GroupPost {
+                post: Box::new(post),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| ClientError::Stopped)?;
+        tokio::time::timeout(REQUEST_TIMEOUT, rx)
+            .await
+            .map_err(|_| ClientError::Timeout)?
+            .map_err(|_| ClientError::NotConnected)?
+    }
+
+    /// Read a group mailbox from now on, as a member at `watch.epoch`,
+    /// from after `watch.since` (or wherever this connection has read up
+    /// to, if further); what arrives comes as [`ClientEvent::GroupItems`].
+    /// Asked for again on every connection until
+    /// [`Client::group_unwatch`].
+    pub async fn group_watch(&self, watch: MailboxWatch) -> Result<(), ClientError> {
+        self.cmd_tx
+            .send(Command::GroupWatch { watch })
+            .await
+            .map_err(|_| ClientError::Stopped)
+    }
+
+    /// Stop reading a group mailbox. The relay keeps sending what arrives
+    /// there until the connection that asked for it ends.
+    pub async fn group_unwatch(&self, group: GroupId) -> Result<(), ClientError> {
+        self.cmd_tx
+            .send(Command::GroupUnwatch { group })
+            .await
+            .map_err(|_| ClientError::Stopped)
     }
 
     async fn sequencer(
         &self,
         group: GroupId,
         frame: ClientFrame,
-    ) -> Result<SequencerAnswer, ClientError> {
+    ) -> Result<(SequencerAnswer, Option<u64>), ClientError> {
         if !self.relay_supports(feature::GROUPS) {
             return Err(ClientError::Relay("the relay does not serve groups".into()));
         }
@@ -2379,6 +2500,7 @@ async fn run(
         pending,
         transfers: Transfers::default(),
         fanouts: FanOuts::default(),
+        watches: HashMap::new(),
     };
     loop {
         let mut holds = Holds::default();
@@ -2463,6 +2585,19 @@ async fn run(
                     Some(Command::Sequencer { reply, .. }) => {
                         let _ = reply.send(Err(ClientError::NotConnected));
                     }
+                    Some(Command::GroupPost { reply, .. }) => {
+                        let _ = reply.send(Err(ClientError::NotConnected));
+                    }
+                    Some(Command::GroupWatch { watch }) => {
+                        let since = queues.watches.get(&watch.group).map_or(0, |w| w.since);
+                        queues.watches.insert(
+                            watch.group,
+                            MailboxWatch { since: watch.since.max(since), ..watch },
+                        );
+                    }
+                    Some(Command::GroupUnwatch { group }) => {
+                        queues.watches.remove(&group);
+                    }
                     Some(Command::PeerHead { .. }) => {}
                 },
             }
@@ -2508,29 +2643,138 @@ type KeyPackageReplies = HashMap<
     UserId,
     VecDeque<oneshot::Sender<Result<Option<(KeyPackageDeposit, bool)>, ClientError>>>,
 >;
-type SequencerReplies =
-    HashMap<GroupId, VecDeque<oneshot::Sender<Result<SequencerAnswer, ClientError>>>>;
+type SequencerReplies = HashMap<
+    GroupId,
+    VecDeque<oneshot::Sender<Result<(SequencerAnswer, Option<u64>), ClientError>>>,
+>;
+type PostReplies = HashMap<String, oneshot::Sender<Result<PostAnswer, ClientError>>>;
 
-/// Hand the sequencer's answer to whoever asked for that group.
-fn answer_sequencer(frame: ServerFrame, sequencer: &mut SequencerReplies) {
+/// What the session keeps about the group mailboxes it reads.
+struct GroupFrames<'a> {
+    sequencer: &'a mut SequencerReplies,
+    posts: &'a mut PostReplies,
+    watches: &'a mut HashMap<GroupId, MailboxWatch>,
+}
+
+/// Hand a group frame from either connection to whoever waits for it: the
+/// sequencer's answer to whoever asked for that group, a post's to its
+/// poster, and a mailbox's items to the front end.
+async fn group_frame(frame: ServerFrame, at: GroupFrames<'_>, ev_tx: &mpsc::Sender<ClientEvent>) {
     let (group, answer) = match frame {
-        ServerFrame::GroupState { group, epoch } => (group, SequencerAnswer::Stands(epoch)),
+        ServerFrame::GroupState { group, epoch, seq } => {
+            (group, (SequencerAnswer::Stands(epoch), seq))
+        }
         ServerFrame::GroupRejected { group, code, epoch } => (
             group,
-            match (code, epoch) {
-                (ErrorCode::Stale, Some(epoch)) => SequencerAnswer::Stale(epoch),
-                (ErrorCode::Exists, Some(epoch)) => SequencerAnswer::Exists(epoch),
-                (ErrorCode::NotFound, _) => SequencerAnswer::NotFound,
-                (ErrorCode::Forbidden, _) => SequencerAnswer::Forbidden,
-                (ErrorCode::RateLimited, _) => SequencerAnswer::RateLimited,
-                (code, _) => SequencerAnswer::Other(format!("{code:?}")),
-            },
+            (
+                match (code, epoch) {
+                    (ErrorCode::Stale, Some(epoch)) => SequencerAnswer::Stale(epoch),
+                    (ErrorCode::Exists, Some(epoch)) => SequencerAnswer::Exists(epoch),
+                    (ErrorCode::NotFound, _) => SequencerAnswer::NotFound,
+                    (ErrorCode::Forbidden, _) => SequencerAnswer::Forbidden,
+                    (ErrorCode::RateLimited, _) => SequencerAnswer::RateLimited,
+                    (code, _) => SequencerAnswer::Other(format!("{code:?}")),
+                },
+                None,
+            ),
         ),
+        ServerFrame::GroupPosted { id, seq, .. } => {
+            if let Some(reply) = at.posts.remove(&id) {
+                let _ = reply.send(Ok(PostAnswer::Posted(seq)));
+            }
+            return;
+        }
+        ServerFrame::GroupPostRejected {
+            id,
+            code,
+            epoch,
+            message,
+            ..
+        } => {
+            if let Some(reply) = at.posts.remove(&id) {
+                let _ = reply.send(Ok(PostAnswer::Refused {
+                    code,
+                    epoch,
+                    message,
+                }));
+            }
+            return;
+        }
+        ServerFrame::GroupItems {
+            group,
+            epoch,
+            items,
+            stands,
+        } => {
+            // Read on from here next time, if the mailbox is still read
+            // as of the same epoch.
+            if let (Some(watch), Some(last)) = (at.watches.get_mut(&group), items.last())
+                && watch.epoch == epoch
+            {
+                watch.since = watch.since.max(last.seq);
+            }
+            let _ = ev_tx
+                .send(ClientEvent::GroupItems {
+                    group,
+                    epoch,
+                    items,
+                    stands,
+                })
+                .await;
+            return;
+        }
+        ServerFrame::GroupFetchRejected {
+            group,
+            epoch,
+            code,
+            message,
+        } => {
+            if at.watches.get(&group).is_some_and(|w| w.epoch == epoch) {
+                at.watches.remove(&group);
+            }
+            let _ = ev_tx
+                .send(ClientEvent::GroupFetchRefused {
+                    group,
+                    epoch,
+                    code,
+                    message,
+                })
+                .await;
+            return;
+        }
         _ => return,
     };
-    if let Some(reply) = sequencer.get_mut(&group).and_then(VecDeque::pop_front) {
+    if let Some(reply) = at.sequencer.get_mut(&group).and_then(VecDeque::pop_front) {
         let _ = reply.send(Ok(answer));
     }
+}
+
+/// The frame that asks for `watch`'s mailbox.
+fn fetch_frame(watch: &MailboxWatch) -> ClientFrame {
+    ClientFrame::GroupFetch {
+        group: watch.group,
+        epoch: watch.epoch,
+        cap: watch.cap,
+        since: watch.since,
+    }
+}
+
+/// Ask for every mailbox in `watches`, on the anonymous connection when
+/// this session submits on one (once it is ready: its `Ready` asks
+/// again), on this one otherwise. `false` if this one broke.
+async fn fetch_all(
+    sink: &mut WsSink,
+    submission: &mut Submission,
+    watches: &HashMap<GroupId, MailboxWatch>,
+) -> bool {
+    for watch in watches.values() {
+        match send_frame(sink, submission, fetch_frame(watch)).await {
+            Handed::Broken => return false,
+            Handed::Waiting => return true,
+            Handed::Sent => {}
+        }
+    }
+    true
 }
 
 /// Where outgoing envelopes go on this connection.
@@ -2552,6 +2796,8 @@ struct Queues {
     pending: PendingIds,
     transfers: Transfers,
     fanouts: FanOuts,
+    /// The group mailboxes read, asked for again on every connection.
+    watches: HashMap<GroupId, MailboxWatch>,
 }
 
 /// One authenticated connection, from connect to disconnect.
@@ -2568,6 +2814,7 @@ async fn session(
         pending,
         transfers,
         fanouts,
+        watches,
     } = queues;
     let pending: &PendingIds = pending;
     let relay_url = setup.relay_url.as_str();
@@ -2686,6 +2933,7 @@ async fn session(
     let mut deposits: DepositReplies = VecDeque::new();
     let mut key_package_replies: KeyPackageReplies = HashMap::new();
     let mut sequencer: SequencerReplies = HashMap::new();
+    let mut posts: PostReplies = HashMap::new();
     let Transfers { uploads, downloads } = transfers;
     let mut keepalive = tokio::time::interval(KEEPALIVE);
     keepalive.tick().await; // first tick fires immediately; skip it
@@ -2849,6 +3097,43 @@ async fn session(
                     }
                     sequencer.entry(group).or_default().push_back(reply);
                 }
+                Some(Command::GroupPost { post, reply }) => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let Post { group, epoch, cap, data } = *post;
+                    let frame = ClientFrame::GroupPost { group, epoch, cap, id: id.clone(), data };
+                    // As the sequencer's frames go; but with
+                    // --require-anonymous a post that cannot go now is
+                    // refused at once, and its envelopes wait instead.
+                    let handed = match send_frame(&mut sink, &mut submission, frame.clone()).await {
+                        Handed::Waiting if setup.require_anonymous => {
+                            let _ = reply.send(Err(ClientError::NotConnected));
+                            continue;
+                        }
+                        Handed::Waiting => {
+                            if sink.send(text(&frame)).await.is_ok() { Handed::Sent } else { Handed::Broken }
+                        }
+                        other => other,
+                    };
+                    if handed == Handed::Broken {
+                        let _ = reply.send(Err(ClientError::NotConnected));
+                        return Ok(Exit::Disconnected("send failed".into()));
+                    }
+                    posts.insert(id, reply);
+                }
+                Some(Command::GroupWatch { watch }) => {
+                    let since = watches.get(&watch.group).map_or(0, |w| w.since);
+                    let watch = MailboxWatch { since: watch.since.max(since), ..watch };
+                    watches.insert(watch.group, watch);
+                    // Asked for at once where it can be; otherwise when
+                    // the anonymous connection is ready, which asks for
+                    // every mailbox read.
+                    if send_frame(&mut sink, &mut submission, fetch_frame(&watch)).await == Handed::Broken {
+                        return Ok(Exit::Disconnected("send failed".into()));
+                    }
+                }
+                Some(Command::GroupUnwatch { group }) => {
+                    watches.remove(&group);
+                }
                 // Transfers asked for before `Published` (the relay replays
                 // the mailbox first, and a delivered file is fetched at
                 // once) wait for it; `Published` resumes them.
@@ -2913,6 +3198,10 @@ async fn session(
                             held_sequencer.push(frame);
                         }
                     }
+                    // A new anonymous connection reads nothing until asked.
+                    if !fetch_all(&mut sink, &mut submission, watches).await {
+                        return Ok(Exit::Disconnected("send failed".into()));
+                    }
                     if !flush_outbox(&mut sink, &mut submission, outbox).await
                         || !resume_transfers(&mut sink, &mut submission, uploads, downloads).await
                     {
@@ -2924,7 +3213,10 @@ async fn session(
                         return Ok(Exit::Disconnected("send failed".into()));
                     }
                 }
-                Some(SubmitEvent::Group(frame)) => answer_sequencer(*frame, &mut sequencer),
+                Some(SubmitEvent::Group(frame)) => {
+                    let at = GroupFrames { sequencer: &mut sequencer, posts: &mut posts, watches };
+                    group_frame(*frame, at, ev_tx).await;
+                }
                 Some(SubmitEvent::Down { reason }) => {
                     debug!("anonymous submission down: {reason}");
                     if let Submission::Anonymous(s) = &mut submission {
@@ -2971,6 +3263,7 @@ async fn session(
                         .await;
                     if !flush_outbox(&mut sink, &mut submission, outbox).await
                         || !resume_transfers(&mut sink, &mut submission, uploads, downloads).await
+                        || !fetch_all(&mut sink, &mut submission, watches).await
                     {
                         return Ok(Exit::Disconnected("resend failed".into()));
                     }
@@ -3170,6 +3463,14 @@ async fn session(
                             {
                                 return Ok(Exit::Disconnected("resend failed".into()));
                             }
+                            // The group mailboxes read are asked for here
+                            // when this connection submits; the anonymous
+                            // one asks when it is ready.
+                            if matches!(submission, Submission::Authenticated)
+                                && !fetch_all(&mut sink, &mut submission, watches).await
+                            {
+                                return Ok(Exit::Disconnected("send failed".into()));
+                            }
                         }
                     }
                     ServerFrame::PrekeyStatus {
@@ -3221,8 +3522,14 @@ async fn session(
                             let _ = reply.send(Ok(package.map(|p| (p, last_resort))));
                         }
                     }
-                    frame @ (ServerFrame::GroupState { .. } | ServerFrame::GroupRejected { .. }) => {
-                        answer_sequencer(frame, &mut sequencer);
+                    frame @ (ServerFrame::GroupState { .. }
+                    | ServerFrame::GroupRejected { .. }
+                    | ServerFrame::GroupPosted { .. }
+                    | ServerFrame::GroupPostRejected { .. }
+                    | ServerFrame::GroupItems { .. }
+                    | ServerFrame::GroupFetchRejected { .. }) => {
+                        let at = GroupFrames { sequencer: &mut sequencer, posts: &mut posts, watches };
+                        group_frame(frame, at, ev_tx).await;
                     }
                     ServerFrame::Challenge { .. } | ServerFrame::AuthOk { .. } => {
                         debug!("ignoring unexpected handshake frame mid-session");

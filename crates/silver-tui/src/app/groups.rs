@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use silver_client::groups::{
     Change, Created, GroupEvent, GroupLink, GroupState, Groups, Outgoing, Staged,
 };
-use silver_client::{ClientError, GroupError, KeyPackageStatus, SequencerAnswer};
+use silver_client::{ClientError, GroupError, KeyPackageStatus, PostAnswer, SequencerAnswer};
 use silver_protocol::bundle::capability as bundle_capability;
 use silver_protocol::group::{GroupBody, GroupId, GroupKind};
 use silver_protocol::wire::feature;
@@ -36,6 +36,15 @@ pub(super) enum Purpose {
     /// A device of this identity's added to, or taken out of, the group:
     /// nothing to say in the group, since its members are identities.
     Device(UserId),
+    /// The group mailbox capability of the epoch the group stands at,
+    /// filled in after a commit from an older client (section 13.11).
+    Mailbox,
+}
+
+/// A change to the group mailboxes read, for the connection.
+pub(super) enum WatchOp {
+    Watch(silver_client::MailboxWatch),
+    Unwatch(GroupId),
 }
 
 /// Key package deposits wait this long after the relay said the deposit
@@ -823,6 +832,7 @@ impl App {
                     group: created.group,
                     purpose: Purpose::Create,
                     answer,
+                    appended: false,
                 })
                 .await;
         });
@@ -856,6 +866,11 @@ impl App {
 
     /// Put a sequencer entry back that the relay has lost.
     fn recreate_entry(&mut self, created: silver_client::groups::Created) {
+        self.send_entry(created, Purpose::Refresh);
+    }
+
+    /// Ask the sequencer for `created`, for `purpose`.
+    fn send_entry(&mut self, created: silver_client::groups::Created, purpose: Purpose) {
         let client = self.client.clone();
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
@@ -866,30 +881,59 @@ impl App {
             let _ = tx
                 .send(Internal::GroupSequenced {
                     group: created.group,
-                    purpose: Purpose::Refresh,
+                    purpose,
                     answer,
+                    appended: false,
                 })
                 .await;
         });
     }
 
     pub(super) fn run_staged(&mut self, staged: Staged, purpose: Purpose) {
+        // The commit goes into the group mailbox as the sequencer moves,
+        // so a reader may fetch it at once: whatever it names in the blob
+        // store goes up first, and a commit whose blob did not go up does
+        // not go to the sequencer either.
+        let item = if self.client.relay_keeps_group_mailboxes() {
+            self.groups.take_staged_item(&staged.group)
+        } else {
+            None
+        };
         let client = self.client.clone();
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
-            let answer = client.group_commit(staged).await.map_err(|e| e.to_string());
+            let mut data = None;
+            let mut failed = None;
+            if let Some((item, uploads)) = item {
+                for upload in uploads {
+                    if let Err(e) = client.upload_chunks(upload.blob, upload.chunks).await {
+                        failed = Some(format!("the commit could not be uploaded: {e}"));
+                        break;
+                    }
+                }
+                data = Some(item);
+            }
+            let (answer, appended) = match failed {
+                Some(e) => (Err(e), false),
+                None => match client.group_commit_with(staged, data).await {
+                    Ok((answer, seq)) => (Ok(answer), seq.is_some()),
+                    Err(e) => (Err(e.to_string()), false),
+                },
+            };
             let _ = tx
                 .send(Internal::GroupSequenced {
                     group: staged.group,
                     purpose,
                     answer,
+                    appended,
                 })
                 .await;
         });
     }
 
-    /// Upload what needs uploading, then queue every envelope; the outcome
-    /// comes back as [`Internal::GroupSent`].
+    /// Upload what needs uploading, post to the group mailbox, then queue
+    /// every envelope, and the mailbox readers' too if the post did not
+    /// go in; the outcome comes back as [`Internal::GroupSent`].
     pub(super) fn fan_out(
         &mut self,
         group: GroupId,
@@ -898,7 +942,15 @@ impl App {
         text: Option<String>,
         reply_to: Option<String>,
     ) {
-        let envelope_ids: Vec<String> = outgoing.envelopes.iter().map(|e| e.id.clone()).collect();
+        // The readers' envelopes count until the post is known to have
+        // gone in; then they are taken off again (`on_group_sent`).
+        let envelope_ids: Vec<String> = outgoing
+            .envelopes
+            .iter()
+            .chain(&outgoing.fallback)
+            .map(|e| e.id.clone())
+            .collect();
+        let fallback_ids: Vec<String> = outgoing.fallback.iter().map(|e| e.id.clone()).collect();
         if let Some(message) = &id {
             for envelope in &envelope_ids {
                 self.group_envelopes
@@ -911,14 +963,28 @@ impl App {
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
             let mut result: Result<(), ClientError> = Ok(());
+            let mut unused = Vec::new();
             for upload in outgoing.uploads {
                 if let Err(e) = client.upload_chunks(upload.blob, upload.chunks).await {
                     result = Err(e);
                     break;
                 }
             }
+            let mut envelopes = outgoing.envelopes;
             if result.is_ok() {
-                for envelope in outgoing.envelopes {
+                match outgoing.post {
+                    Some(post) => match client.group_post(post).await {
+                        Ok(PostAnswer::Posted(_)) => unused = fallback_ids,
+                        refused => {
+                            tracing::debug!(
+                                "the group mailbox did not take a post ({refused:?}); sending envelopes"
+                            );
+                            envelopes.extend(outgoing.fallback);
+                        }
+                    },
+                    None => envelopes.extend(outgoing.fallback),
+                }
+                for envelope in envelopes {
                     if let Err(e) = client.submit_envelope(envelope).await {
                         result = Err(e);
                         break;
@@ -932,6 +998,7 @@ impl App {
                     text,
                     reply_to,
                     result: result.map_err(|e| e.to_string()),
+                    unused,
                 })
                 .await;
         });
@@ -942,13 +1009,27 @@ impl App {
         group: GroupId,
         purpose: Purpose,
         answer: Result<SequencerAnswer, String>,
+        appended: bool,
     ) {
         let name = self.group_name(&group);
         match (purpose, answer) {
+            // The capability is in: the mailbox is asked for again.
+            (Purpose::Mailbox, Ok(SequencerAnswer::Stands(_))) => {
+                self.mailbox_watched.remove(&group);
+                self.mailbox_retry.remove(&group);
+                self.sync_group_watches();
+            }
+            (Purpose::Mailbox, answer) => {
+                tracing::debug!(
+                    "the group mailbox capability for {name} was not filled in: {}",
+                    describe_answer(&answer)
+                );
+            }
             (Purpose::Create, Ok(SequencerAnswer::Stands(_))) => {
                 if let Some(pane) = self.group_pane(&group) {
                     self.select(pane);
                 }
+                self.sync_group_watches();
                 self.system(
                     Level::Info,
                     format!(
@@ -966,40 +1047,44 @@ impl App {
                     describe_answer(&answer)
                 ));
             }
-            (purpose, Ok(SequencerAnswer::Stands(_))) => match self
-                .groups
-                .commit_staged(&group, now_ms())
-            {
-                Ok(outgoing) => {
-                    let note = match &purpose {
-                        Purpose::Add(users) => format!("you added {}", self.names(users)),
-                        Purpose::Join(user) => format!("{} joined by link", self.member_name(user)),
-                        Purpose::Remove(users) => format!("you removed {}", self.names(users)),
-                        Purpose::Leave(user) => format!("{} left", self.member_name(user)),
-                        Purpose::Rename(new) => format!("you renamed the group to {new}"),
-                        Purpose::Admin { user, admin: true } => {
-                            format!("you made {} an admin", self.member_name(user))
+            (purpose, Ok(SequencerAnswer::Stands(_))) => {
+                match self.groups.commit_staged_with(&group, now_ms(), appended) {
+                    Ok(outgoing) => {
+                        let note = match &purpose {
+                            Purpose::Add(users) => format!("you added {}", self.names(users)),
+                            Purpose::Join(user) => {
+                                format!("{} joined by link", self.member_name(user))
+                            }
+                            Purpose::Remove(users) => format!("you removed {}", self.names(users)),
+                            Purpose::Leave(user) => format!("{} left", self.member_name(user)),
+                            Purpose::Rename(new) => format!("you renamed the group to {new}"),
+                            Purpose::Admin { user, admin: true } => {
+                                format!("you made {} an admin", self.member_name(user))
+                            }
+                            Purpose::Admin { user, admin: false } => {
+                                format!("{} is no longer an admin", self.member_name(user))
+                            }
+                            Purpose::Refresh | Purpose::Device(_) => String::new(),
+                            Purpose::Rejoin(user) => {
+                                format!("you re-added {}", self.member_name(user))
+                            }
+                            Purpose::Create | Purpose::Mailbox => unreachable!("handled above"),
+                        };
+                        if !note.is_empty() {
+                            self.note_in_group(group, &note);
                         }
-                        Purpose::Admin { user, admin: false } => {
-                            format!("{} is no longer an admin", self.member_name(user))
+                        self.fan_out(group, outgoing, None, None, None);
+                        self.sync_group_watches();
+                        if matches!(
+                            purpose,
+                            Purpose::Add(_) | Purpose::Join(_) | Purpose::Rejoin(_)
+                        ) {
+                            self.tell_newcomers_the_timer(group);
                         }
-                        Purpose::Refresh | Purpose::Device(_) => String::new(),
-                        Purpose::Rejoin(user) => format!("you re-added {}", self.member_name(user)),
-                        Purpose::Create => unreachable!("handled above"),
-                    };
-                    if !note.is_empty() {
-                        self.note_in_group(group, &note);
                     }
-                    self.fan_out(group, outgoing, None, None, None);
-                    if matches!(
-                        purpose,
-                        Purpose::Add(_) | Purpose::Join(_) | Purpose::Rejoin(_)
-                    ) {
-                        self.tell_newcomers_the_timer(group);
-                    }
+                    Err(e) => self.toast(format!("Could not apply the change to {name}: {e}")),
                 }
-                Err(e) => self.toast(format!("Could not apply the change to {name}: {e}")),
-            },
+            }
             // The relay lost the entry (its headstone's grace period ran
             // out, or it was restored from a backup older than the
             // group). Any member re-creates it from what the group itself
@@ -1069,7 +1154,7 @@ impl App {
                 let what = match &purpose {
                     // Quiet: a self-update is tried again later, and a
                     // leaver is taken out by whichever admin's commit won.
-                    Purpose::Refresh | Purpose::Leave(_) => return,
+                    Purpose::Refresh | Purpose::Leave(_) | Purpose::Mailbox => return,
                     // A device that lost the race is added or taken out
                     // again by /devices join or the next unlink.
                     Purpose::Device(device) => {
@@ -1130,7 +1215,15 @@ impl App {
         text: Option<String>,
         reply_to: Option<String>,
         result: Result<(), String>,
+        unused: Vec<String>,
     ) {
+        for envelope in unused {
+            if let Some((_, message)) = self.group_envelopes.remove(&envelope)
+                && let Some(n) = self.group_outstanding.get_mut(&message)
+            {
+                *n = n.saturating_sub(1);
+            }
+        }
         match result {
             Ok(()) => {
                 if let (Some(id), Some(text)) = (id, text) {
@@ -1492,7 +1585,14 @@ impl App {
                         .download_chunks(reference.blob.clone(), reference.chunks)
                         .await
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(Internal::GroupParked { from, body, chunks }).await;
+                    let _ = tx
+                        .send(Internal::GroupParked {
+                            from,
+                            body,
+                            chunks,
+                            mailbox: false,
+                        })
+                        .await;
                 });
             }
             _ => {}
@@ -1504,6 +1604,7 @@ impl App {
         from: UserId,
         body: Box<GroupBody>,
         chunks: Result<Vec<Vec<u8>>, String>,
+        mailbox: bool,
     ) {
         let Some(reference) = &body.blob else {
             return;
@@ -1523,7 +1624,171 @@ impl App {
                 return;
             }
         };
-        self.take_group_message(from, &body, &mls);
+        if mailbox {
+            self.take_group_item(&body, &mls);
+        } else {
+            self.take_group_message(from, &body, &mls);
+        }
+    }
+
+    // --- the group mailbox ---------------------------------------------------
+
+    /// Ask the connection for every group mailbox this client reads, at
+    /// the epoch it stands at, where that changed since it last asked;
+    /// and stop reading those of groups it is no longer in.
+    pub(super) fn sync_group_watches(&mut self) {
+        let watches = self.groups.mailbox_watches();
+        let mut ops = Vec::new();
+        let live: HashSet<GroupId> = watches.iter().map(|w| w.group).collect();
+        for watch in watches {
+            if self.mailbox_watched.get(&watch.group) != Some(&watch.epoch) {
+                self.mailbox_watched.insert(watch.group, watch.epoch);
+                ops.push(WatchOp::Watch(watch));
+            }
+        }
+        let gone: Vec<GroupId> = self
+            .mailbox_watched
+            .keys()
+            .filter(|g| !live.contains(g))
+            .copied()
+            .collect();
+        for group in gone {
+            self.mailbox_watched.remove(&group);
+            ops.push(WatchOp::Unwatch(group));
+        }
+        if ops.is_empty() {
+            return;
+        }
+        // One task hands them over in order, so a later epoch's read is
+        // never overtaken by an earlier one's.
+        let tx = self.mailbox_tx.get_or_insert_with(|| {
+            let (tx, mut rx) = mpsc::unbounded_channel::<WatchOp>();
+            let client = self.client.clone();
+            tokio::spawn(async move {
+                while let Some(op) = rx.recv().await {
+                    let sent = match op {
+                        WatchOp::Watch(watch) => client.group_watch(watch).await,
+                        WatchOp::Unwatch(group) => client.group_unwatch(group).await,
+                    };
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+            });
+            tx
+        });
+        for op in ops {
+            let _ = tx.send(op);
+        }
+    }
+
+    /// Items arrived from `group`'s mailbox (as [`ClientEvent::GroupItems`]).
+    pub(super) fn on_group_items(
+        &mut self,
+        group: GroupId,
+        epoch: u64,
+        items: Vec<silver_protocol::wire::GroupItem>,
+        stands: u64,
+    ) {
+        let _ = epoch;
+        let me = self.groups.account();
+        let mut last = None;
+        for item in &items {
+            last = Some(item.seq);
+            let body = match self.groups.open_item(&group, item) {
+                Ok(Some(body)) => body,
+                Ok(None) => continue,
+                // Only a member can seal an item; one that does not open
+                // is the relay's doing or a member's, and says nothing
+                // the user can act on.
+                Err(e) => {
+                    tracing::warn!("a group mailbox item could not be opened: {e}");
+                    continue;
+                }
+            };
+            match (&body.mls, &body.blob) {
+                (Some(mls), _) => {
+                    let mls = mls.clone();
+                    self.take_group_item(&body, &mls);
+                }
+                (None, Some(reference)) => {
+                    if self.fetched_blobs.contains(&reference.blob) {
+                        continue;
+                    }
+                    self.fetched_blobs.insert(reference.blob.clone());
+                    let client = self.client.clone();
+                    let tx = self.internal_tx.clone();
+                    let reference = reference.clone();
+                    let body = Box::new(body);
+                    tokio::spawn(async move {
+                        let chunks = client
+                            .download_chunks(reference.blob.clone(), reference.chunks)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx
+                            .send(Internal::GroupParked {
+                                from: me,
+                                body,
+                                chunks,
+                                mailbox: true,
+                            })
+                            .await;
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(seq) = last
+            && let Err(e) = self.groups.note_mailbox_read(&group, seq)
+        {
+            tracing::warn!("noting where the group mailbox was read to: {e}");
+        }
+        // The sequencer stands past us, and nothing here took us there:
+        // noted, to be asked again once the commits between have had time
+        // to arrive by envelope.
+        if let Err(e) = self.groups.note_stands(&group, stands, now_ms()) {
+            tracing::warn!("noting where the group stands: {e}");
+        }
+        self.sync_group_watches();
+    }
+
+    /// The relay would not let this client read `group`'s mailbox as of
+    /// `epoch`. Where it holds no capability for the epoch (a commit
+    /// from a client that does not use the mailbox moved the group
+    /// there), this client fills it in, once.
+    pub(super) fn on_group_fetch_refused(
+        &mut self,
+        group: GroupId,
+        epoch: u64,
+        code: silver_protocol::wire::ErrorCode,
+        message: String,
+    ) {
+        tracing::debug!("the relay would not let us read a group mailbox: {message} ({code:?})");
+        if self.mailbox_watched.get(&group) != Some(&epoch) {
+            return; // asked for afresh since
+        }
+        self.mailbox_retry.insert(group);
+        if code == silver_protocol::wire::ErrorCode::NotFound
+            && self.mailbox_filled.insert((group, epoch))
+            && let Ok(entry) = self.groups.sequencer_entry(&group)
+            && entry.epoch == epoch
+            && entry.mailbox.is_some()
+        {
+            self.send_entry(entry, Purpose::Mailbox);
+        }
+    }
+
+    fn take_group_item(&mut self, body: &GroupBody, mls: &[u8]) {
+        match self.groups.receive_item(body, mls, now_ms()) {
+            Ok(events) => self.apply_group_events(events),
+            Err(e) => {
+                let name = self.group_name(&body.group);
+                self.system(
+                    Level::Warn,
+                    format!("A group message for {name} could not be handled: {e}"),
+                );
+            }
+        }
     }
 
     fn take_group_message(&mut self, from: UserId, body: &GroupBody, mls: &[u8]) {
@@ -1540,6 +1805,15 @@ impl App {
     }
 
     fn apply_group_events(&mut self, events: Vec<GroupEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        self.apply_each_group_event(events);
+        // A commit, a Welcome or a removal moves what is read where.
+        self.sync_group_watches();
+    }
+
+    fn apply_each_group_event(&mut self, events: Vec<GroupEvent>) {
         for event in events {
             match event {
                 GroupEvent::Message {
@@ -1953,6 +2227,12 @@ impl App {
             return;
         }
         self.last_group_maintenance = Instant::now();
+        // Mailboxes the relay would not let us read are asked for again:
+        // another member may have filled the capability in since.
+        for group in std::mem::take(&mut self.mailbox_retry) {
+            self.mailbox_watched.remove(&group);
+        }
+        self.sync_group_watches();
         // The account's unlinked devices: the engine refuses their
         // Welcomes and requests, and their leaves are taken out of every
         // group this client may take them out of, one per pass, until none

@@ -66,7 +66,7 @@ ML-KEM interface reproduces the ciphertexts exactly.
 | `envelope.json` | the sealed-sender layer from a fixed seed: signed (v1) and deniable (v4) |
 | `body.json` | the padded encoding of each body kind, a copy for a second device naming its message's id, a device revocation, and the everyday kinds of section 4.7 (a reply, an edit, a deletion, a reaction given and withdrawn, a timer) among them |
 | `transparency.json` | the subject, bundle and statement leaves (bundles with and without a device list, a linked device's own, and a device revocation among them), and a three-entry chain with every hash and head |
-| `group.json` | the group context and leaf seal-key extensions as bytes, the invite link key and join proof, the sequencer token hash, and an application message's plaintext (section 13); the MLS messages themselves follow RFC 9420 |
+| `group.json` | the group context and leaf seal-key extensions as bytes, the invite link key and join proof, the sequencer token hash, an application message's plaintext, and a group mailbox item with its capability hash, associated data and padded body, under a given nonce (section 13); the MLS messages themselves follow RFC 9420 |
 | `blob.json` | file chunk nonces, associated data and ciphertexts |
 | `device.json` | linking a device (section 14): the link key from the link's secret, a provisioning message sealed under it, and a device certificate as the bytes a group leaf carries |
 | `address.json` | private mailbox addresses (sections 4.8 and 7.6): a fetch key from an address seed, a new address from a fixed seed, the subscribe and delete proofs with the bytes they sign and the frames that carry them, an envelope sealed to an address (signed and deniable), and the address body |

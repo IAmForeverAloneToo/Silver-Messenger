@@ -601,6 +601,7 @@ async fn a_required_anonymous_connection_is_never_replaced() {
             group: silver_protocol::group::GroupId::generate(),
             epoch: 0,
             next: [7; 32],
+            mailbox: None,
         })
         .await;
     assert!(created.is_err(), "nothing answered it: {created:?}");

@@ -2,9 +2,9 @@
 
 The record of the decisions behind protocol sections 4.8 and 7.6. Where
 this note and the code later disagree, the code wins and this note is
-corrected. This is the first of the steps the full design plans: one-to-one
-addresses. A mailbox per group, rotation, addresses between one's own
-devices and blind tokens come later (see "What is left").
+corrected. One-to-one addresses came first, in 1.0.0; a mailbox per group
+followed (section 5). Rotation, addresses between one's own devices and
+blind tokens come later (see "What is left").
 
 The problem: a relay stores every envelope under its recipient's id, so
 its database, and any backup or seized copy of it, says who each message
@@ -143,11 +143,82 @@ Each side falls back on its own, as protocol section 15.1 asks:
 * A relay rolled back to a version without addresses refuses mail to
   them as `not_found`, and clients fall back to device ids.
 
-## 5. What is left
+## 5. Group mailboxes
 
-* **A mailbox per group**, read by every member with a capability from
-  the MLS exporter, so a group message is uploaded once and the relay no
-  longer reads membership from a burst of envelopes.
+Protocol section 13.11. Fan-out sealed a group message to every member,
+so the relay's database said who was in each group as plainly as it had
+said who each message was for. Now a group has one mailbox, and a
+message goes into it once.
+
+**A capability per epoch, from the exporter.** `cap(e)` and `key(e)`
+come from each epoch's MLS exporter under labels of their own. The
+relay keeps a hash of `cap(e)` for each epoch and is shown `cap(e)` to
+post or read, which every member of the epoch can compute and nobody
+else can; it never sees `key(e)`. So the relay keeps no membership list
+and needs none: it serves whoever shows the capability, on the
+anonymous connection. A member removed at an epoch keeps that epoch's
+capability, and the relay shows a reader nothing from a later epoch
+than the one its capability is for, so it reads nothing written after
+its removal.
+
+**The capability travels with the sequencer.** The committer already
+reads `token(e + 1)` from the staged commit; it reads `cap(e + 1)` the
+same way and sends its hash with `group_commit`, so the relay learns the
+next epoch's capability in the step that makes the epoch. A commit by an
+older client brings none, and the first reader refused for it fills it
+in with a `group_create` for the epoch it stands at, which only a member
+of that epoch can send. That keeps mixed groups working without a
+second round trip on every commit.
+
+**Commits are filed by the sequencer, in order.** The commit itself
+rides in `group_commit` and is appended under the epoch it leaves in
+the same transaction that moves the entry, and a reader is shown
+nothing past the first item of a later epoch than its own. So a reader
+takes commits strictly in order, and the client's hold queue for
+commits from the future (13.6), with its limits and the ways a stranger
+could fill it, is not used on this path at all: a handshake from ahead
+found in the mailbox is dropped.
+
+**Sealed again, and padded.** An item is the padded group body,
+sealed under `key(e)` with the group and epoch as associated data. The
+MLS message inside is already encrypted, but its header (group id,
+epoch, content type) is not, and the relay would otherwise see which
+items are commits and their exact sizes. Items come in the same
+160-byte steps as bodies.
+
+**Per leaf, not per group.** A leaf declares `0xF004` when its client
+reads the mailbox, and a sender sends envelopes to the leaves that do
+not. Nothing is required of the group, so it moves over one member at a
+time as clients upgrade, and a member whose relay drops the feature
+falls back without the group noticing.
+
+**Falling back.** A refused post becomes the envelopes it replaced; a
+commit the relay did not append is sealed to the readers too. The
+client remembers the hashes of the last 512 MLS messages it read per
+group, so a message that arrives both ways is read once.
+
+**Cursors on the client.** Positions are the relay's, and a client
+keeps the last one it read per group and reads from there after every
+reconnect, so the relay keeps no per-member state beyond the
+connection that is reading. Items expire with mail, after 30 days, and
+a group has a cap of its own (10 000 items or 64 MiB, the oldest going
+first) inside the relay's total for mail. A member away longer than
+that misses a commit and rejoins, as one whose mailbox filled always
+did.
+
+**Backups.** Group items and capabilities are in relay backups, which
+move to format 4. A relay rolled back to a version without them leaves
+them where it cannot reach them, and clients fall back to envelopes.
+
+What it does not hide: which connections, from which network
+addresses, read and post to each group, and when. Without Tor, the
+readers of a group's mailbox approximate its membership by address
+(`THREAT_MODEL.md`). That is less than the per-recipient rows fan-out
+left in the database, and the same as what reading a one-to-one
+address shows.
+
+## 6. What is left
+
 * **Rotation**, with a `replaces` field.
 * **Addresses between one's own devices**, for `sync` copies; linking
   stays on device ids.
