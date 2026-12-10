@@ -2042,7 +2042,7 @@ impl Client {
     }
 
     /// Tell this account's other devices the list as it stands.
-    async fn sync_device_list(&self) {
+    pub async fn sync_device_list(&self) {
         let Some(devices) = &self.devices else {
             return;
         };

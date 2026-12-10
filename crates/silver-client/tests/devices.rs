@@ -726,6 +726,12 @@ async fn a_device_links_by_its_link_and_takes_the_snapshot() {
     // moment later. Waited for rather than left to chance: the laptop
     // must take the account's word about *which devices there are*
     // without taking its own signature back off its own certificate.
+    // That first sync can reach the laptop before `take_link` has
+    // adopted the link, when the laptop rightly drops it as not from
+    // its own account; on a loaded runner it does. So the account syncs
+    // once more now that the laptop is surely linked, and whichever
+    // copy arrives first is the one checked.
+    alice_c.sync_device_list().await;
     wait_for(&mut laptop_ev, "alice's device list", |e| {
         matches!(e, ClientEvent::Sync { device, sync }
             if *device == alice.user_id() && matches!(**sync, Sync::Devices { .. }))
