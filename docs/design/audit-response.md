@@ -277,3 +277,17 @@ directory unprotected by 0.10.0 or earlier has `groups.json`,
 gone (SM-C-02); and a relay that stored a device revocation under the
 old rule keeps the record, inert, until an operator drops it with
 `silver-relay admin unrevoke-device` (SM-R-01).
+
+## 7. Corrections
+
+Made after the code landed, dated.
+
+* **2026-12-10, the two length prefixes.** Section 1 calls the 0.11.0
+  fix for SM-P-06 a length-prefixed ratchet AAD; it is a length check
+  (`RatchetHeader::check_lengths`), the layout unchanged. That prefix
+  and the one SM-P-03's row defers, in the signed capability list, were
+  both left for a domain bump at 1.0. At the protocol freeze (roadmap
+  item 56) neither was taken: the fixed lengths and the `[a-z0-9_]`
+  rule already make each encoding unambiguous, and the bump would have
+  cut off every 0.x peer for no gain. Both layouts stay as they are for
+  the whole of v4 (protocol section 15).

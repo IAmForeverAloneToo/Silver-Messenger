@@ -4,7 +4,8 @@ This is the wire format and the cryptography as implemented on `main`. It
 is written so that a second implementation could interoperate with this one
 without reading the source; where the source and this document disagree,
 the source is the bug. Byte encodings, domain strings and constants are
-given exactly.
+given exactly. From version 1.0 it is frozen as protocol v4, and
+section 15 says what a 1.x release may still add.
 
 Five protocol versions coexist, all inside the same envelope, so a relay
 cannot tell them apart from the outside. **v1** is the sealed-envelope
@@ -115,24 +116,23 @@ What a relay stores for a user and serves on lookup:
   with `caps_signature = sign("silver-messenger/v4/bundle-caps", dh_public
   (32) || caps.join("\n"))`. A capability name is one or more of
   `[a-z0-9_]`, which is what makes that join unambiguous: no name can hold
-  the separator, so `["a", "b"]` and `["a\nb"]` are not two readings of one
-  signature, and a bundle whose list carries a name outside the set is
+  the separator, so `["a", "b"]` and `["a\nb"]` are not two readings of
+  one signature, and a bundle whose list carries a name outside the set is
   refused rather than read as advertising nothing. (The names are
-  length-prefixed in the transparency leaf already, and will be in the
-  signed bytes at the next domain bump.) `pq_ratchet` says the client
-  reads v4 bodies
-  (section 4.2). The signature lets a peer trust the advertisement even
-  though the relay serves it; a relay that drops the fields only downgrades
-  the session to v3, which the clients show, and one that adds them cannot
-  forge the signature. A client publishes `pq_ratchet` only when it also
-  publishes ML-KEM keys, since v4 needs the post-quantum handshake. A relay
-  older than 0.8.0 drops the two fields when it re-serialises the bundle,
-  so the post-quantum ratchet needs a relay that keeps them. From 0.9.0
-  the list may also carry `groups`: the client keeps MLS key packages on
-  deposit and reads group bodies (section 13); a client adds a contact to
-  a group only when the contact's bundle says so. And `devices`: the
-  client reads `sync` content from its own devices and may be sent to
-  per device (section 14).
+  length-prefixed in the transparency leaf already; the signed bytes keep
+  the join for the whole of v4, section 15.) `pq_ratchet` says the client
+  reads v4 bodies (section 4.2). The signature lets a peer trust the
+  advertisement even though the relay serves it; a relay that drops the
+  fields only downgrades the session to v3, which the clients show, and
+  one that adds them cannot forge the signature. A client publishes
+  `pq_ratchet` only when it also publishes ML-KEM keys, since v4 needs the
+  post-quantum handshake. A relay older than 0.8.0 drops the two fields
+  when it re-serialises the bundle, so the post-quantum ratchet needs a
+  relay that keeps them. From 0.9.0 the list may also carry `groups`: the
+  client keeps MLS key packages on deposit and reads group bodies (section
+  13); a client adds a contact to a group only when the contact's bundle
+  says so. And `devices`: the client reads `sync` content from its own
+  devices and may be sent to per device (section 14).
 * From 0.9.0 a bundle may also carry the account's signed device list
   (`devices`, `devices_signature`) or, on a linked device's bundle, the
   account's certificate for it (`device_of`); section 14 gives them. A
@@ -1388,6 +1388,8 @@ Two byte layouts the vectors pin that the sections above give in prose:
 * The capability list is signed (section 2) as `dh_public (32) || caps
   joined by "\n"`, so a capability name never contains a newline.
 
+Both stay as they are for the whole of v4 (section 15).
+
 Known and left as it is: the envelope `id` (section 3) is outside every
 AEAD and signature. A relay can rename an envelope, which lets it defeat
 de-duplication of that envelope or make a receipt name an id its sender
@@ -2609,3 +2611,70 @@ another device. A succession moves no devices. A relay cannot add a
 device (the list is signed) or make a certificate, and a revoked device
 it keeps serving is caught by the log; what it learns of devices, and
 what a device's thief gets, `THREAT_MODEL.md` says.
+
+## 15. Stability
+
+From version 1.0 this document is frozen as **protocol v4**, named
+for the body two current clients speak to each other: sections 1 to 14
+as they stand, the v5 group body and the v1 and v2 bodies of section 8
+included. Through every 1.x release nothing in it is removed or changes
+meaning, and no byte layout, domain string, constant or vector in
+`docs/vectors/` moves; a change that would move one is not a 1.x
+change. Any 1.x client works with any 1.x relay and any 1.x peer.
+Whatever one side has and the other lacks is negotiated as section
+15.1 says and left unused, never a failure.
+
+The two layouts section 12.1 spells out stay as they are for the whole
+of v4: the ratchet header's associated data without length prefixes,
+and the capability list signed as names joined by `"\n"`. Both were
+once marked for "the next domain bump"; the rules that already hold
+(the fixed lengths of `kem` and `kem_ct`, and capability names in
+`[a-z0-9_]`, section 2) make each encoding unambiguous, so the bump is
+not taken.
+
+### 15.1 What a 1.x release may add
+
+Each addition is offered by the side that has it and used only once
+the other side has said it understands it.
+
+| Addition | Used only when |
+| --- | --- |
+| A relay feature (7.3) | The relay lists it in `auth_ok`'s `features`. |
+| A client → relay frame | The relay advertises the feature that brings it. |
+| A relay → client frame, error code or rejection code | It answers a frame or field the client sent because the relay advertised the feature. |
+| An optional field on an existing frame, bundle or body | Always; its absence means what it meant in 1.0. |
+| A body capability (4.3) or bundle capability (section 2) | Always; a name in `[a-z0-9_]`. |
+| A content type (4.1) | The recipient's last `caps` named the capability that brings it. |
+| An MLS leaf capability or leaf extension (13.1) | Every leaf in the group declares it; never added to `RequiredCapabilities`. |
+| A further MLS ciphersuite (13.1) | Key packages under it are asked for by name, and a group moves to it only once every leaf declares it. |
+| A new value in an existing field | The receiving side created it and handed it out, as an envelope `to` naming a mailbox its recipient registered. |
+
+This rests on what a reader of version 1.0 does with what it does not
+know:
+
+* An unknown JSON field is ignored (the notation above), and so are
+  unknown feature strings and capability names.
+* An unknown content type is refused, which is why a sender waits for
+  the capability.
+* An unknown relay → client frame type or error code ends the client's
+  connection, which is why a relay sends one only in answer.
+* An unknown client → relay frame is answered with `error` `malformed`.
+  After the first frame the connection stays open, so a client that
+  sends one by mistake loses nothing but that frame; as the first
+  frame, where `auth` or a frame of 7.2 belongs, it ends the
+  connection.
+
+### 15.2 What only a new protocol version may do
+
+Anything else: a new body `v`, a field that becomes required, a value
+that becomes refused, a changed domain string, byte layout or constant,
+a feature, frame, capability or content type taken out of the
+implementation, or a different answer to a frame that version 1.0
+knows. That takes a new protocol version, released as version 2.0
+under the policy in [SECURITY.md](../SECURITY.md#supported-versions).
+
+One exception keeps a reader safe without waiting for version 2.0: a
+1.x release may refuse what an earlier 1.x accepted when no honest 1.x peer
+sends it, as the stricter readers of 0.10.1 and 0.11.0 did. Where a
+security fix cannot be made that way, it ships anyway, and the
+changelog says which older peers it cuts off.

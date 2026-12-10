@@ -3,6 +3,8 @@
 Notable changes to Silver Messenger. Versions follow [semantic
 versioning](https://semver.org); while the major version is 0, a minor bump
 means behaviour or the wire protocol changed in a way worth reading about.
+From 1.0, what a major, minor and patch release promise is in
+[SECURITY.md](SECURITY.md#supported-versions).
 A release's entry opens with a paragraph on what it is, then an
 **Upgrading** paragraph on what changes on disk or between versions,
 then `Security`, `Added`, `Changed` and `Fixed` as the release needs
@@ -47,6 +49,16 @@ The releases, newest first; each version links to its entry.
 | [0.1.0](#010---2026-09-04) | 2026-09-04 | First tagged release |
 
 ## Unreleased
+
+### Added
+
+- Protocol v4 is frozen for 1.x (roadmap item 56): `docs/PROTOCOL.md`
+  section 15 says what a 1.x release may still add, each addition used
+  only once the other side has said it understands it, and what waits
+  for 2.0. The two length prefixes once left for a domain bump at 1.0
+  are not taken; nothing on the wire changes.
+- A support policy in `SECURITY.md`: security fixes for the latest
+  release, and for the last 1.x for six months after 2.0.
 
 ### Changed
 

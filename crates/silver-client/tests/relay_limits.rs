@@ -287,6 +287,48 @@ async fn idle_connections_are_closed_and_pings_keep_them() {
     assert_eq!(state.counters().idle_closed, 2);
 }
 
+/// A frame a 1.x release adds, sent to a relay that does not know it
+/// (`docs/PROTOCOL.md` section 15.1): refused as malformed, and the
+/// connection carries on, on either kind of connection.
+#[tokio::test]
+async fn a_frame_this_relay_does_not_know_is_refused_and_the_connection_goes_on() {
+    let (url, _state) = start(Policy::default()).await;
+    let unknown = r#"{"type":"added_in_1_x","addr":"AAAA"}"#;
+
+    let mut ws = open(&url, None).await;
+    authenticate(&mut ws).await;
+    ws.send(Message::Text(unknown.into())).await.unwrap();
+    assert!(is_refusal(&next(&mut ws).await, ErrorCode::Malformed));
+    send(&mut ws, &ClientFrame::Ping).await;
+    assert!(matches!(next(&mut ws).await, Some(ServerFrame::Pong)));
+
+    let mut anonymous = open(&url, None).await;
+    let Some(ServerFrame::Challenge { .. }) = next(&mut anonymous).await else {
+        panic!("no challenge");
+    };
+    send(
+        &mut anonymous,
+        &ClientFrame::BlobGet {
+            blob: new_blob_id(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        next(&mut anonymous).await,
+        Some(ServerFrame::BlobRejected { .. })
+    ));
+    anonymous.send(Message::Text(unknown.into())).await.unwrap();
+    assert!(is_refusal(
+        &next(&mut anonymous).await,
+        ErrorCode::Malformed
+    ));
+    send(&mut anonymous, &ClientFrame::Ping).await;
+    assert!(matches!(
+        next(&mut anonymous).await,
+        Some(ServerFrame::Pong)
+    ));
+}
+
 #[tokio::test]
 async fn registrations_per_address_and_identities_are_capped() {
     let (url, state) = start(Policy {

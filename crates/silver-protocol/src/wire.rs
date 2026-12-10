@@ -549,6 +549,41 @@ mod tests {
     }
 
     #[test]
+    fn the_readers_protocol_section_15_relies_on() {
+        // What a 1.x release may add rests on what this version does with
+        // what it does not know (docs/PROTOCOL.md section 15.1). An unknown
+        // field and an unknown feature string are ignored, both ways.
+        assert_eq!(
+            ClientFrame::decode(r#"{"type":"ping","added_in_1_x":[1]}"#).unwrap(),
+            ClientFrame::Ping
+        );
+        assert_eq!(
+            ServerFrame::decode(r#"{"type":"pong","added_in_1_x":{"a":1}}"#).unwrap(),
+            ServerFrame::Pong
+        );
+        let id = Identity::generate().user_id();
+        let auth_ok = format!(
+            r#"{{"type":"auth_ok","user_id":"{id}","features":["prekeys","added_in_1_x"]}}"#
+        );
+        assert_eq!(
+            ServerFrame::decode(&auth_ok).unwrap(),
+            ServerFrame::AuthOk {
+                user_id: id,
+                features: vec![feature::PREKEYS.into(), "added_in_1_x".into()],
+                head: None,
+            }
+        );
+        // An unknown frame type does not decode on either side: the relay
+        // answers it `malformed`, and a client ends the connection, which
+        // is why a relay sends a new frame or code only in answer.
+        assert!(ClientFrame::decode(r#"{"type":"added_in_1_x"}"#).is_err());
+        assert!(ServerFrame::decode(r#"{"type":"added_in_1_x"}"#).is_err());
+        assert!(
+            ServerFrame::decode(r#"{"type":"error","code":"added_in_1_x","message":""}"#).is_err()
+        );
+    }
+
+    #[test]
     fn group_frames_round_trip() {
         let group = GroupId([3; 32]);
         let deposit = KeyPackageDeposit {

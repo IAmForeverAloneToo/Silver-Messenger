@@ -203,7 +203,8 @@ undocumented:
    files change.
 2. `docs/THREAT_MODEL.md` and `docs/SECURITY_ASSESSMENT.md` re-read
    where the release changed what they claim, and their baseline moved
-   to the new version; `docs/PROTOCOL.md` where the wire changed.
+   to the new version; `docs/PROTOCOL.md` where the wire changed, and
+   only as its section 15 allows within 1.x.
 3. The version bump, CI green on the commit, the tag through the
    release workflow, the assets checked as
    [docs/RELEASES.md](docs/RELEASES.md) says, the packaging commit.

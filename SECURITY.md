@@ -110,15 +110,32 @@ metadata the threat model says they see.
 | Version | Security fixes |
 | --- | --- |
 | `main` | Yes |
-| The latest release (`0.x.y` with the highest `x`) | Yes, as a patch release |
+| The latest release | Yes, as a patch release |
+| The last `1.x`, once 2.0 is out | For six months after 2.0, as patch releases |
 | Earlier releases | No: upgrade |
 
-Clients and relays interoperate across the last two minor versions, so
-an upgrade does not need everyone to move at once. While the major
-version is 0 there is one supported line at a time. A
-fix that changes the wire protocol is released together with a compatible
-client and relay, and the changelog says what stops working with older
-peers.
+What a release promises from 1.0:
+
+* **1.x keeps protocol v4.** Every 1.x client and relay works with
+  every other, whichever is newer. A 1.x release adds only what
+  [protocol section 15](docs/PROTOCOL.md#15-stability) allows, offered
+  so that an older peer or relay never meets it; nothing on the wire is
+  removed or changes meaning. 1.0 also works with 0.25 clients and
+  relays.
+* **Minor and patch.** A minor release (1.1) may add features, wire
+  additions among them; a patch release (1.1.1) fixes and adds nothing
+  on the wire.
+* **What is on disk moves forward.** A 1.x relay opens the database of
+  any earlier 1.x relay or 0.25, and a 1.x client the data directory of
+  any earlier 1.x client or 0.25. Going back a version is not promised;
+  [docs/UPGRADING.md](docs/UPGRADING.md) says per version what a
+  rollback costs.
+* **Only 2.0 changes the protocol.** A change section 15 does not allow
+  waits for 2.0, which the changelog announces at least one minor
+  release ahead, saying what stops working with 1.x.
+* **The one exception is a security fix.** One that needs a 1.x reader
+  to refuse what an earlier 1.x sends ships in 1.x, and the changelog
+  says which older peers it cuts off.
 
 ## Verifying what you run
 

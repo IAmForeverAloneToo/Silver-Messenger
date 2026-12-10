@@ -158,8 +158,9 @@ impl RatchetHeader {
     /// `kem` and a 1088-byte `kem_ct`. Nothing is known to follow from that
     /// today — the root key derived from the two differs, so the message
     /// key does and the AEAD fails — but the encoding should not need the
-    /// accident. A length prefix goes in at the next domain bump; until
-    /// then the lengths are fixed, so refusing anything else is enough.
+    /// accident. The layout is frozen with protocol v4
+    /// (`docs/PROTOCOL.md` section 15) and the lengths are fixed, so
+    /// refusing anything else is what keeps it unambiguous.
     pub(crate) fn check_lengths(&self) -> Result<(), ProtocolError> {
         if self
             .kem
