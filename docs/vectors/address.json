@@ -1,0 +1,160 @@
+{
+  "description": "Private mailbox addresses (sections 4.8 and 7.6): a fetch key from a device's address seed, a new address from a fixed generator seed, the subscribe and delete proofs and the frames that carry them, an envelope sealed to an address, and the body that hands an address to a contact's device.",
+  "cases": [
+    {
+      "name": "fetch_key_0",
+      "inputs": {
+        "kind": "fetch_key",
+        "seed": "4JI1bvwkw8ttjTo7x4NV2VR7KMODtocFXGMFPNRUzZk=",
+        "index": 0
+      },
+      "outputs": {
+        "kind": "fetch_key",
+        "info": "c2lsdmVyLW1lc3Nlbmdlci92MS9hZGRyZXNzLWtleQAAAAA=",
+        "key_seed": "73jpOvXWCSZfnYz7CgF/6dysQKsGLAgfV1dzPchNFN8=",
+        "public": "ayVD9xytS4fMsV8HPhLpuJX7GZxqt7hfc7n179Q5ruP"
+      }
+    },
+    {
+      "name": "fetch_key_7",
+      "inputs": {
+        "kind": "fetch_key",
+        "seed": "4JI1bvwkw8ttjTo7x4NV2VR7KMODtocFXGMFPNRUzZk=",
+        "index": 7
+      },
+      "outputs": {
+        "kind": "fetch_key",
+        "info": "c2lsdmVyLW1lc3Nlbmdlci92MS9hZGRyZXNzLWtleQAAAAc=",
+        "key_seed": "Qu24QmWvQSSw1B1oeLaW+kKnWBywjg0kLIpRU6aamYY=",
+        "public": "HxfyA64HsXPja3auTsLj7xUG349tAtifaMqAmUsT9Ze3"
+      }
+    },
+    {
+      "name": "new_address",
+      "inputs": {
+        "kind": "new_address",
+        "rng_seed": "TwiFrakRmNVbQDWLJKsok668BaKK/wZKpzzeAV3+0Mg="
+      },
+      "outputs": {
+        "kind": "new_address",
+        "drawn": "/66U4kNggNfDh97GMzfq14GIRoA26Ng6L+ayDzVYhls=",
+        "address": "AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU"
+      }
+    },
+    {
+      "name": "proofs",
+      "inputs": {
+        "kind": "proofs",
+        "seed": "4JI1bvwkw8ttjTo7x4NV2VR7KMODtocFXGMFPNRUzZk=",
+        "index": 7,
+        "address": "AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU",
+        "host": "Relay.Example:443",
+        "nonce": "ntkug1cth6APedxSlrmUJxYTdi4bMiQf/Lt4Vf18tfI="
+      },
+      "outputs": {
+        "kind": "proofs",
+        "normalized_host": "relay.example",
+        "message": "cmVsYXkuZXhhbXBsZZ7ZLoNXLYegD3ncUpa5lCcWE3YuGzIkH/y7eFX9fLXykjUTA8yKH5xWe2tk47qx9P22gPQHbJ6pXs9iDy0+E1s=",
+        "subscribe_domain": "silver-messenger/v1/address-subscribe",
+        "subscribe_signed": "c2lsdmVyLW1lc3Nlbmdlci92MS9hZGRyZXNzLXN1YnNjcmliZQByZWxheS5leGFtcGxlntkug1cth6APedxSlrmUJxYTdi4bMiQf/Lt4Vf18tfKSNRMDzIofnFZ7a2TjurH0/baA9Adsnqlez2IPLT4TWw==",
+        "subscribe_signature": "XRKnmjopeww2ZrKta23hptdv2NJfVRXj9LeC58KZBlNhfwWPWjgWAKa57dUV1PRowiac2zRhJLGOIU+77zZGAA==",
+        "delete_domain": "silver-messenger/v1/address-delete",
+        "delete_signed": "c2lsdmVyLW1lc3Nlbmdlci92MS9hZGRyZXNzLWRlbGV0ZQByZWxheS5leGFtcGxlntkug1cth6APedxSlrmUJxYTdi4bMiQf/Lt4Vf18tfKSNRMDzIofnFZ7a2TjurH0/baA9Adsnqlez2IPLT4TWw==",
+        "delete_signature": "2MyI4M3xvWzOw1SYL4P0vOHv6d+rNrwF77UNiczfj3oJBYNN46XvWmKjdGeK8qkofhIhb+Ybd6CHTaMpBQ7TBg==",
+        "create_frame": "{\"type\":\"addr_create\",\"addr\":\"AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU\",\"key\":\"HxfyA64HsXPja3auTsLj7xUG349tAtifaMqAmUsT9Ze3\"}",
+        "subscribe_frame": "{\"type\":\"subscribe\",\"host\":\"relay.example\",\"addrs\":[{\"addr\":\"AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU\",\"sig\":\"XRKnmjopeww2ZrKta23hptdv2NJfVRXj9LeC58KZBlNhfwWPWjgWAKa57dUV1PRowiac2zRhJLGOIU+77zZGAA==\"}]}",
+        "delete_frame": "{\"type\":\"addr_delete\",\"host\":\"relay.example\",\"addr\":\"AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU\",\"sig\":\"2MyI4M3xvWzOw1SYL4P0vOHv6d+rNrwF77UNiczfj3oJBYNN46XvWmKjdGeK8qkofhIhb+Ybd6CHTaMpBQ7TBg==\"}"
+      }
+    },
+    {
+      "name": "envelope_at_address_signed",
+      "inputs": {
+        "kind": "envelope_at_address",
+        "sender": {
+          "signing_seed": "BIsT39RgarB5ig+jiTdH7qqhm1324Tazmk4MXGbcZGo=",
+          "dh_secret": "ivF7/NVZVxgo68ET180l9VuoxGhe1O9WctzPHYea7uE="
+        },
+        "recipient": {
+          "signing_seed": "SVcuyb98jLsfLrds24qkphgcKqgasRtjjMa6R1ER84c=",
+          "dh_secret": "9VJKXsZLeSVCDYZmqEF7xXFEfzmjbsduJ0fhs+E/I0c="
+        },
+        "address": "AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU",
+        "body": "eyJzZW50X2F0X21zIjoxNzAwMDAwMDAwMDAwLCJlcG9jaCI6MCwic2VxIjowLCJjb250ZW50Ijp7InR5cGUiOiJ0ZXh0IiwiYm9keSI6ImhlbGxvLCBib2IifSwiaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEifSAgICAgICAgICAgICAgICAgICAgICAgIA==",
+        "signed": true,
+        "rng_seed": "gWiUCL8wsk0dr2YZFkwVoTzz7QIhC2oJEvede7hquns="
+      },
+      "outputs": {
+        "kind": "envelope_at_address",
+        "aad": "kjUTA8yKH5xWe2tk47qx9P22gPQHbJ6pXs9iDy0+E1vcOTvlOAhOq49BiHUBGMTKBNYVE1w0CNgakZ7yowv9dg==",
+        "signed_bytes": "kjUTA8yKH5xWe2tk47qx9P22gPQHbJ6pXs9iDy0+E1vcOTvlOAhOq49BiHUBGMTKBNYVE1w0CNgakZ7yowv9drEH4E8UpN40QJx9sdRurKtZXWY/Cthx2Hsic2VudF9hdF9tcyI6MTcwMDAwMDAwMDAwMCwiZXBvY2giOjAsInNlcSI6MCwiY29udGVudCI6eyJ0eXBlIjoidGV4dCIsImJvZHkiOiJoZWxsbywgYm9iIn0sImlkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIn0gICAgICAgICAgICAgICAgICAgICAgICA=",
+        "signature": "MEdyfJnfG+eGOV632at2lQUG/xfD9CzP34+bx8ajwNzAx8bakGm9Yk6pc12kOsYMoKexMrvSNhM12OA8AC5UCQ==",
+        "envelope": {
+          "id": "846c388c-e6dd-4314-a804-a85d87286c87",
+          "to": "AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU",
+          "ephemeral_public": "3Dk75TgITquPQYh1ARjEygTWFRNcNAjYGpGe8qML/XY=",
+          "nonce": "sQfgTxSk3jRAnH2x1G6sq1ldZj8K2HHY",
+          "ciphertext": "VlDQy+nBpWAwsWUjJ4gTISWZBxXlebnfAdJ/jz2FHcLyZqpgUpw/A06tnd6lF5VdRVJHJtXiM8RhX3oaYR7lp6PcqnSKdv2zSOOHXI2H/M9g0SFQddXurjO+D8PvndS162VL9fcQm1BWfiFrpWgaEcaMkIGhAuhTmWk+z/gJBbg7h0wtdMlCsouCGeb1epT9kH3TltDy4NbVJ368a12ojPX1QBcWEwcXh868qGwHVitJj1V5BM8b2eY4TEXT4R9jw1Lh4Vwc9ozhrC/J/B6UQO3Uejrphg1vjM70b9FxOOyQVa4o1Cvf0kTNtVXt07LubS7aylonLs7MK5HroKwTtTwd9a16ZOTQ3ln4V4QL3c8="
+        }
+      }
+    },
+    {
+      "name": "envelope_at_address_deniable",
+      "inputs": {
+        "kind": "envelope_at_address",
+        "sender": {
+          "signing_seed": "BIsT39RgarB5ig+jiTdH7qqhm1324Tazmk4MXGbcZGo=",
+          "dh_secret": "ivF7/NVZVxgo68ET180l9VuoxGhe1O9WctzPHYea7uE="
+        },
+        "recipient": {
+          "signing_seed": "SVcuyb98jLsfLrds24qkphgcKqgasRtjjMa6R1ER84c=",
+          "dh_secret": "9VJKXsZLeSVCDYZmqEF7xXFEfzmjbsduJ0fhs+E/I0c="
+        },
+        "address": "AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU",
+        "body": "eyJ2Ijo0LCJzZXNzaW9uIjoiUnk2aGhDNGc5ZWNKeGpQMmJvR3pmZz09IiwibWVzc2FnZSI6eyJoZWFkZXIiOnsiZGgiOiJLQ3JiYmNLS2toZHpQWXNzSjdvRzVqTS9KSUtpSGkxZSsyQzNHOTdEV3lrPSIsInBuIjowLCJuIjozfSwiY2lwaGVydGV4dCI6Im8vb0RwemE0empQYWVKRFRkMVIyQkViMitWWWdoUHE0S2RrUG5WbnhxTVk9In19ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA=",
+        "signed": false,
+        "rng_seed": "gWiUCL8wsk0dr2YZFkwVoTzz7QIhC2oJEvede7hquns="
+      },
+      "outputs": {
+        "kind": "envelope_at_address",
+        "aad": "kjUTA8yKH5xWe2tk47qx9P22gPQHbJ6pXs9iDy0+E1vcOTvlOAhOq49BiHUBGMTKBNYVE1w0CNgakZ7yowv9dg==",
+        "signed_bytes": "kjUTA8yKH5xWe2tk47qx9P22gPQHbJ6pXs9iDy0+E1vcOTvlOAhOq49BiHUBGMTKBNYVE1w0CNgakZ7yowv9drEH4E8UpN40QJx9sdRurKtZXWY/Cthx2HsidiI6NCwic2Vzc2lvbiI6IlJ5NmhoQzRnOWVjSnhqUDJib0d6Zmc9PSIsIm1lc3NhZ2UiOnsiaGVhZGVyIjp7ImRoIjoiS0NyYmJjS0traGR6UFlzc0o3b0c1ak0vSklLaUhpMWUrMkMzRzk3RFd5az0iLCJwbiI6MCwibiI6M30sImNpcGhlcnRleHQiOiJvL29EcHphNHpqUGFlSkRUZDFSMkJFYjIrVllnaFBxNEtka1BuVm54cU1ZPSJ9fSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg",
+        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+        "envelope": {
+          "id": "846c388c-e6dd-4314-a804-a85d87286c87",
+          "to": "AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU",
+          "ephemeral_public": "3Dk75TgITquPQYh1ARjEygTWFRNcNAjYGpGe8qML/XY=",
+          "nonce": "sQfgTxSk3jRAnH2x1G6sq1ldZj8K2HHY",
+          "ciphertext": "VlDQy+nBpWAwsWUjJ4gTISWZBxXlebnfAdJ/jz2FHcLCIdgcy0Mk5MiUw2l8vOPIQFS4MRYWHwu+0OHdp70le2MbbK4aH0DRBkr0ASm9OsPAdpBizgfYvQZm7//vs4C862VOsqNQ6BNRRD9r7j1FBMye8sinWrAgnT43hrkmDb0I3Qx4A58GptPOGfDnO9PtjHLAlpy8uc7GYGuhfkqojKyjQQdACwl+ptO6sy12PyhEh0NGcZwK/LN1dlybxVQLsDu4mQUdo5fj3zG+9RngOqCPdyjonE0xntn0c8MvKuaTGLI6h3ONxwGf4RC1h7D0b2HVhT53dI/Ycdub4el50bjPkfeuZi3t/K/asyDRaTGHrZMcfuzhEpY2y1GMGmEStSK0F1REw4znXG4J02ICdktcOcGE/dPwL0edQRvb5QkH1iWLQc9/Ut0kErL4fkOTGhEh48z2JXnrbpOFzgtyjU2o/ku0j+U/YIRk8QXFGFCeIRpYms4dPvaQffewfpNV2ASVZZGbr/kCPZf68HOB6vhEgM+/UeV6CFmcGq++SxiXdYIrPBz6g3N8yBinB+d8"
+        }
+      }
+    },
+    {
+      "name": "address_body_asking",
+      "inputs": {
+        "kind": "address_body",
+        "addr": "AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU",
+        "ask": true,
+        "sent_at_ms": 1700000000000,
+        "id": "00000000-0000-4000-8000-000000000001"
+      },
+      "outputs": {
+        "kind": "address_body",
+        "encoded": "{\"sent_at_ms\":1700000000000,\"epoch\":0,\"seq\":0,\"content\":{\"type\":\"address\",\"addr\":\"AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU\",\"ask\":true},\"id\":\"00000000-0000-4000-8000-000000000001\"}                                                                                                                                        "
+      }
+    },
+    {
+      "name": "address_body",
+      "inputs": {
+        "kind": "address_body",
+        "addr": "AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU",
+        "ask": false,
+        "sent_at_ms": 1700000000000,
+        "id": "00000000-0000-4000-8000-000000000001"
+      },
+      "outputs": {
+        "kind": "address_body",
+        "encoded": "{\"sent_at_ms\":1700000000000,\"epoch\":0,\"seq\":0,\"content\":{\"type\":\"address\",\"addr\":\"AqjTreCiiiqfxYZR4n1E4MjH9CU4oPsNYtrWncj1nejU\"},\"id\":\"00000000-0000-4000-8000-000000000001\"}                                                                                                                                                   "
+      }
+    }
+  ]
+}

@@ -273,7 +273,7 @@ and with the database engine's cache. A relay under its default cap of
 
 **Disk.** The database holds queued messages until they are acknowledged
 or expire (30 days by default; at most 1000 messages or 32 MiB per
-recipient), encrypted files on deposit (1 GiB in total by default,
+recipient, and 500 or 8 MiB per mailbox address), encrypted files on deposit (1 GiB in total by default,
 expiring with the messages), and a few kilobytes per identity. Plan for
 the file cap plus the mailbox caps of your active users, and as much
 again for backups on the same disk. The database file does not shrink
@@ -313,12 +313,15 @@ capitals with `SILVER_RELAY_` in front: `--max-connections` is
 | `--blob-storage-mib` | 1024 | Files on deposit in total | Disk |
 | `--mailbox-storage-mib` | 4096 | Queued messages in every mailbox together; 0 for no cap | Disk. Mail is freed as recipients acknowledge it and by `--message-ttl-days`; past the cap a send is answered `storage_full` |
 | `--blob-mib-per-address-per-hour` | 256 | Uploads from one address; 0 stops uploads | Abuse, or a shared address |
+| `--address-creations-per-hour` | 200 per address | Private mailbox addresses one client address may make; 0 turns addresses off | A shared address (a NAT, a Tor exit) where many people make them at once; 0 if you will not keep them |
+| `--max-addresses` | 1000000 | Mailbox addresses kept in total; 0 for no cap | A small relay: a few per contact per user |
+| `--max-address-messages`, `--max-address-mib` | 500, 8 | What one mailbox address may hold; 0 for no cap on either | Users who are offline for long stretches |
 | `--max-groups` | 100000 | Groups with a live epoch sequencer entry; 0 for no cap | Rarely: a group costs the relay almost nothing, so this guards against a loop making entries rather than sizing anything |
 | `--trusted-proxy` | none | Whose `X-Forwarded-For` names the client | A TLS front on this host that writes the header: `127.0.0.1,::1`; never Tor |
 | `--allow-unbound-auth` | off | Accept the older login, which signs the challenge without the relay's name and is worth the same at any relay | Only while clients older than 0.6.0 remain; the relay says at start what allowing it costs |
 | `--host` | the ACME domains and the names in `--tls-cert` | The names clients reach this relay by, which a bound login must name | A TLS front, an onion address, or an address clients use literally |
 
-Three of them in more detail:
+Four of them in more detail:
 
 - `--log-entries-per-user-per-hour` is where the transparency log's
   growth is bounded: the log is append-only and kept for good, and a
@@ -326,6 +329,16 @@ Three of them in more detail:
 - `--max-groups` counts sequencer entries, one counter and one hash
   each. An entry idle for 180 days is retired, and its headstone is
   dropped 180 days after that; neither counts against the cap.
+- `--address-creations-per-hour` governs private mailbox addresses
+  (protocol section 7.6): each client gives each device of each contact
+  an address on the relay, made and read on a connection that never
+  logs in, and its contacts' mail is stored there instead of under its
+  id, so your database no longer says who each message is for. They
+  need anonymous submission; with `--anonymous-sends-per-minute 0` there
+  are none. An address unused for `--message-ttl-days` is deleted with
+  what it holds, and a client blocking a contact deletes the address it
+  gave them. With 0, the relay stops offering them; those already made
+  keep being delivered to until they go unused.
 - `--host` matters because without the name, a login collected by
   another relay under that name is taken here (protocol section 7.1).
   The relay says at start which names it takes, or that it knows none.
@@ -380,7 +393,7 @@ say:
 | `silver_relay_uptime_seconds` | Since the last start |
 | `silver_relay_connections_open`, `silver_relay_connections_limit` | Open WebSocket connections against the cap |
 | `silver_relay_connected_addresses` | Distinct client addresses connected |
-| `silver_relay_refused_total{reason}` | Refusals by kind: `connection`, `registration`, `upload` |
+| `silver_relay_refused_total{reason}` | Refusals by kind: `connection`, `registration`, `upload`, `mailbox_address` |
 | `silver_relay_idle_closed_total` | Connections closed for silence |
 | `silver_relay_slow_closed_total` | Connections closed because the client stopped reading what was written to it (a frame did not go within 30 seconds) |
 | `silver_relay_anonymous_submissions_total` | Messages submitted on connections that never logged in |
@@ -390,6 +403,7 @@ say:
 | `silver_relay_key_packages`, `silver_relay_groups`, `silver_relay_retired_groups`, `silver_relay_groups_limit` | MLS key packages on deposit, groups with a live sequencer entry, entries retired for sitting still, and the cap |
 | `silver_relay_group_commits_total`, `silver_relay_group_rejections_total` | Group commits the sequencer accepted and refused |
 | `silver_relay_devices`, `silver_relay_device_revocations_total` | Linked devices, and device revocations held |
+| `silver_relay_mailbox_addresses`, `silver_relay_mailbox_addresses_limit`, `silver_relay_mailbox_addresses_read` | Private mailbox addresses kept against the cap, and how many a connection is reading now |
 | `silver_relay_certificate_expiry_seconds`, `silver_relay_acme_failures_total` | When the served certificate expires (0 while there is none), and renewals that failed |
 
 Reading them:

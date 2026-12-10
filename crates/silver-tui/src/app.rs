@@ -4489,6 +4489,7 @@ impl App {
                         | Content::Succession(_)
                         | Content::DeviceRevocation(_)
                         | Content::Cover { .. }
+                        | Content::Address { .. }
                         | Content::Sync(_)
                         | Content::Provision(_) => None,
                         // An edit, a deletion, a reaction or a timer changes
@@ -4516,7 +4517,10 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    if matches!(content, Content::Receipt { .. } | Content::Cover { .. }) {
+                    if matches!(
+                        content,
+                        Content::Receipt { .. } | Content::Cover { .. } | Content::Address { .. }
+                    ) {
                         tracing::debug!("receipt or cover to {peer} not sent: {e}");
                     } else {
                         self.toast(format!("Not sent: {e}"));
@@ -4777,6 +4781,13 @@ impl App {
                     // line, no receipt, no notification, no unread mark. It
                     // counted as hearing from them above, which is its job.
                     Content::Cover { .. } => {
+                        self.known_ids.insert(message.id);
+                        return;
+                    }
+                    // A mailbox address is the client's business (it was
+                    // taken note of before the message got here), and the
+                    // same as cover to the conversation.
+                    Content::Address { .. } => {
                         self.known_ids.insert(message.id);
                         return;
                     }
@@ -5858,6 +5869,7 @@ impl App {
             | Content::Succession(_)
             | Content::DeviceRevocation(_)
             | Content::Cover { .. }
+            | Content::Address { .. }
             | Content::Sync(_)
             | Content::Provision(_)
             | Content::Edit { .. }
@@ -6318,6 +6330,9 @@ impl App {
             self.persist_blocked();
         }
         self.client.forget_sessions(&id);
+        // The addresses this device gave them are deleted on the relay,
+        // so what they send there is refused rather than read.
+        self.client.drop_addresses_for(&id);
         self.sync_contact(silver_protocol::device::ContactAction::Block { user: id });
         self.refresh_group_list();
         self.number_waiting();

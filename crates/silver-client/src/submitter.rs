@@ -10,10 +10,17 @@
 //! The submitter is a background task with its own reconnect loop. The
 //! main connection hands it frames and gets back the relay's answers, plus
 //! `Ready`/`Down` so it knows when to hand more over.
+//!
+//! It is also where this device's mailbox addresses are made, read and
+//! deleted (`docs/PROTOCOL.md` section 7.6): a connection that never says
+//! who it is asks the relay for the mail at each address, proving it holds
+//! the address's fetch key for this connection's challenge, which `Ready`
+//! carries for the main connection to sign with.
 
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use silver_protocol::Envelope;
 use silver_protocol::wire::{ClientFrame, ErrorCode, ServerFrame};
 use tokio::sync::mpsc;
 use tokio_tungstenite::Connector;
@@ -28,8 +35,17 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 pub(crate) enum SubmitEvent {
-    /// Connected; frames handed over now will be submitted.
-    Ready,
+    /// Connected; frames handed over now will be submitted. `nonce` is
+    /// this connection's challenge, which address proofs sign.
+    Ready {
+        nonce: [u8; 32],
+    },
+    /// Mail at one of this device's addresses; acknowledged on this
+    /// connection (`Ack`), as on the main one.
+    Deliver(Box<Envelope>),
+    /// An answer about an address: `AddrOk`, `AddrRejected` or
+    /// `Subscribed`.
+    Address(Box<ServerFrame>),
     Sent {
         id: String,
     },
@@ -152,14 +168,14 @@ async fn session(
     .await
     .map_err(|_| anyhow::anyhow!("connect timed out"))??;
     let (mut sink, mut stream) = ws.split();
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut stream)).await {
-        Ok(Ok(ServerFrame::Challenge { .. })) => {}
+    let nonce = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut stream)).await {
+        Ok(Ok(ServerFrame::Challenge { nonce, .. })) => nonce,
         Ok(Ok(other)) => anyhow::bail!("expected challenge, got {other:?}"),
         Ok(Err(e)) => return Err(e),
         Err(_) => anyhow::bail!("handshake timed out"),
-    }
+    };
     debug!("anonymous submission connection ready");
-    if events.send(SubmitEvent::Ready).await.is_err() {
+    if events.send(SubmitEvent::Ready { nonce }).await.is_err() {
         return Ok(Exit::Closed);
     }
     let mut keepalive = tokio::time::interval(KEEPALIVE);
@@ -195,6 +211,10 @@ async fn session(
                     Ok(frame @ (ServerFrame::GroupState { .. } | ServerFrame::GroupRejected { .. })) => {
                         SubmitEvent::Group(Box::new(frame))
                     }
+                    Ok(ServerFrame::Deliver { envelope }) => SubmitEvent::Deliver(Box::new(envelope)),
+                    Ok(frame @ (ServerFrame::AddrOk { .. }
+                        | ServerFrame::AddrRejected { .. }
+                        | ServerFrame::Subscribed { .. })) => SubmitEvent::Address(Box::new(frame)),
                     Ok(ServerFrame::Error { code: ErrorCode::Unauthenticated, message }) => {
                         warn!("relay refused anonymous submission: {message}");
                         return Ok(Exit::Refused);

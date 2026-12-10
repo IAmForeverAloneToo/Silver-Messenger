@@ -96,7 +96,18 @@ Can:
 - See every recipient id, the timing of every send and delivery, and
   every envelope's size to the nearest 160 bytes. Bodies are padded in
   steps, so a receipt, a short and a medium message look alike; a long
-  message is still visibly long.
+  message is still visibly long. Between two contacts whose clients and
+  relay have mailbox addresses (protocol sections 4.8 and 7.6), the
+  recipient is a random address instead of an id: nothing the relay
+  stores, and nothing in a backup or a seized copy of its database,
+  says whose an address is, so the database no longer shows who talks
+  to whom. A relay watching live can still tie addresses to their
+  device by matching the network address that reads them with the one
+  its logged-in connection comes from, and by timing: the addresses one
+  connection reads go together, and a connection that reads many is
+  likely one device's. Through Tor each connection has its own circuit
+  and only timing is left. The first message to a stranger, requests,
+  linking, and contacts on older clients still go to ids.
 - See the network address and timing of the connection that submitted
   each envelope. Envelopes arrive on connections that never authenticate,
   so the relay is not told which identity sent them; it can still guess
@@ -227,9 +238,17 @@ Cannot:
   alone and would be worth the same anywhere, only when started with
   `--allow-unbound-login`; a relay refuses it unless its operator allows
   it with `--allow-unbound-auth`.
-- Re-address an envelope to a different recipient: the recipient id is
-  bound into the associated data, and into the signature where a body
-  carries one.
+- Re-address an envelope to a different recipient: the recipient id, or
+  the address it was sealed to, is bound into the associated data, and
+  into the signature where a body carries one.
+- Read, take over or delete a mailbox address without its fetch key:
+  reading and deleting take a signature by the key over the relay's host
+  and the connection's challenge, so a proof seen once is no good on
+  another connection or another relay, and an address cannot be made
+  under an identity's id nor an identity published under an address. It
+  can of course refuse to deliver what is queued at one, as it can for
+  an id, and say an address is gone when it is not, which makes the
+  sender fall back to the device's id.
 - Replay an old envelope to its recipient undetected: envelope ids are
   deduplicated, sequence numbers are checked, and a ratchet message key is
   used once.
@@ -1287,6 +1306,16 @@ real. What remains: it shows the two are in contact, bursts and long
 messages stand out, files are visible, connecting and disconnecting are
 visible, and nothing covers contacts who did not opt in or are not
 around. Off by default because it costs bandwidth.
+
+**Who each message is for.** Closed for what the relay stores between
+contacts on clients and a relay with mailbox addresses (protocol 7.6):
+mail is stored under addresses that name nobody. What remains: a relay
+watching live can match addresses to devices by network address and
+timing, as above, unless the client goes through Tor; requests, first
+contact, linking and older contacts stay on ids; addresses are not yet
+rotated, so one address gathers its whole conversation's history of
+sizes and times; and groups still fan out one envelope per member
+device, so a group's membership shows in its bursts.
 
 **Post-quantum ratchet steps.** Closed for v4 sessions (roadmap item
 41): every ratchet step does an ML-KEM step. A v2 session (older peer or

@@ -395,7 +395,7 @@ impl fmt::Debug for Identity {
     }
 }
 
-fn domain_tagged(domain: &[u8], message: &[u8]) -> Vec<u8> {
+pub(crate) fn domain_tagged(domain: &[u8], message: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(domain.len() + 1 + message.len());
     v.extend_from_slice(domain);
     v.push(0);

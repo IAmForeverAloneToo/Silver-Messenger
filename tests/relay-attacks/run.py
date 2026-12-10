@@ -82,6 +82,24 @@ def b64(n=32):
     return base64.b64encode(os.urandom(n)).decode()
 
 
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def b58(data):
+    n = int.from_bytes(data, "big")
+    out = ""
+    while n:
+        n, r = divmod(n, 58)
+        out = B58[r] + out
+    return "1" * (len(data) - len(data.lstrip(b"\0"))) + out
+
+
+def random_id():
+    """32 random bytes written as an id is. About half are not an Ed25519
+    point, which the relay refuses to parse; callers draw again."""
+    return b58(os.urandom(32))
+
+
 # --- the attacks ---------------------------------------------------------
 
 
@@ -171,12 +189,58 @@ def forwarded_for_is_not_believed_by_default(relay):
     assert len(held) <= 16, f"{len(held)} connections accepted from one address with forged headers"
 
 
+def address_creations_are_capped_across_reconnects(relay):
+    """Mailbox addresses are made on connections that say nothing of who
+    makes them, so the cap on making them goes by the client's address
+    and must hold across reconnects (the relay here allows 5 an hour)."""
+    made = 0
+    for _ in range(4):
+        w = WS(relay.port)
+        w.recv()
+        # A first frame that parses, so the connection is kept.
+        w.send({"type": "subscribe", "host": "127.0.0.1", "addrs": []})
+        w.recv()
+        for _ in range(40):
+            w.send({"type": "addr_create", "addr": random_id(), "key": random_id()})
+            reply = w.recv()
+            if reply.get("type") == "addr_ok":
+                made += 1
+        w.s.close()
+    assert made <= 5, f"{made} addresses made against a limit of 5 an hour"
+    assert made > 0, "no address could be made at all"
+    assert relay.metric("silver_relay_mailbox_addresses") == made
+
+
+def subscribe_floods_are_throttled(relay):
+    """Each address in a subscribe frame costs the relay a signature check,
+    so subscribe frames are limited per connection: a burst, then one a
+    second."""
+    w = WS(relay.port)
+    w.recv()
+    answered, limited = 0, 0
+    for _ in range(40):
+        w.send({"type": "subscribe", "host": "127.0.0.1", "addrs": []})
+        reply = w.recv()
+        if reply.get("type") == "subscribed":
+            answered += 1
+        elif reply.get("code") == "rate_limited":
+            limited += 1
+    assert answered <= 15, f"{answered} of 40 subscribe frames answered at once"
+    assert limited >= 25, f"only {limited} of 40 subscribe frames refused"
+
+
+RELAY_ARGS = {
+    address_creations_are_capped_across_reconnects: ("--address-creations-per-hour", "5"),
+}
+
 ATTACKS = [
     silent_connections_are_closed,
     ping_flood_does_not_grow_memory,
     reconnecting_does_not_reset_limits,
     empty_chunks_count_against_the_cap,
     forwarded_for_is_not_believed_by_default,
+    address_creations_are_capped_across_reconnects,
+    subscribe_floods_are_throttled,
 ]
 
 
@@ -184,7 +248,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))
     failed = 0
     for attack in ATTACKS:
-        relay = Relay()
+        relay = Relay(*RELAY_ARGS.get(attack, ()))
         try:
             attack(relay)
             print(f"{attack.__name__}: OK")

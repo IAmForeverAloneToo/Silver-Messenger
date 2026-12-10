@@ -127,6 +127,18 @@ pub enum Content {
     /// and stops sending to it. Only sent to peers that advertised
     /// `devices`, which know the kind.
     DeviceRevocation(crate::device::DeviceRevocation),
+    /// A mailbox address the sending device made for the recipient device
+    /// alone (section 4.8): the recipient seals everything it sends that
+    /// device from now on with `to` set to `addr` instead of the device's
+    /// id. It replaces any address the same device gave before. `ask`
+    /// says the sender holds no address from the recipient device and
+    /// would like one. Only sent to peers that advertised `addresses`;
+    /// like cover, it is not shown.
+    Address {
+        addr: UserId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ask: bool,
+    },
 }
 
 /// Longest id a plain body may name for the message it is a copy of; an
@@ -287,7 +299,8 @@ impl Content {
             | Self::Cover { .. }
             | Self::Sync(_)
             | Self::Provision(_)
-            | Self::DeviceRevocation(_) => Ok(()),
+            | Self::DeviceRevocation(_)
+            | Self::Address { .. } => Ok(()),
         }
     }
 }
@@ -337,6 +350,9 @@ pub mod capability {
     /// The client understands `Content::Timer` (section 4.7): it deletes
     /// messages of a conversation with a timer when their time comes.
     pub const TIMERS: &str = "timers";
+    /// Understands `address` content and sends to the mailbox addresses
+    /// it is given (section 7.6), through a relay that offers them.
+    pub const ADDRESSES: &str = "addresses";
 }
 
 /// Bodies are padded to a multiple of this many bytes, so a relay sees
@@ -752,6 +768,35 @@ pub fn seal_bytes_unsigned_to(
     seal_bytes_to(sender, to, dh_public, body, false, &mut OsRng)
 }
 
+/// Seal an already encoded [`Body`] for `recipient`, delivered at the
+/// mailbox address `at` rather than at the recipient's id (section 7.6):
+/// the key still comes from the recipient's sealing key, and `at` takes
+/// the place of the id in `to`, in the signature (when `signed`) and in
+/// the associated data, so the relay can no more re-address it than it
+/// could before.
+pub fn seal_bytes_at(
+    sender: &Identity,
+    recipient: &KeyBundle,
+    at: UserId,
+    body: &[u8],
+    signed: bool,
+) -> Result<Envelope, ProtocolError> {
+    seal_bytes_to(sender, at, &recipient.dh_public, body, signed, &mut OsRng)
+}
+
+/// [`seal_bytes_at`] with its random choices drawn from `rng`, in the
+/// order [`seal_bytes_with_rng`] documents. For the test vectors.
+pub fn seal_bytes_at_with_rng<R: CryptoRng>(
+    sender: &Identity,
+    recipient: &KeyBundle,
+    at: UserId,
+    body: &[u8],
+    signed: bool,
+    rng: &mut R,
+) -> Result<Envelope, ProtocolError> {
+    seal_bytes_to(sender, at, &recipient.dh_public, body, signed, rng)
+}
+
 fn seal_bytes_inner<R: CryptoRng>(
     sender: &Identity,
     recipient: &KeyBundle,
@@ -871,7 +916,20 @@ pub fn open(recipient: &Identity, envelope: &Envelope) -> Result<Message, Protoc
 /// Open the sealed layer: verify we are the recipient, decrypt, and check
 /// the sender's signature. The body is returned undecoded.
 pub fn open_bytes(recipient: &Identity, envelope: &Envelope) -> Result<Opened, ProtocolError> {
-    if envelope.to != recipient.user_id() {
+    open_bytes_at(recipient, envelope, |_| false)
+}
+
+/// [`open_bytes`] for a recipient that also reads mailbox addresses of its
+/// own (section 7.6): an envelope whose `to` is the recipient's id, or one
+/// of the addresses `owns` says is the recipient's, is opened; any other
+/// is refused before anything is decrypted. `Opened::to` is the `to` the
+/// envelope carried.
+pub fn open_bytes_at(
+    recipient: &Identity,
+    envelope: &Envelope,
+    owns: impl Fn(&UserId) -> bool,
+) -> Result<Opened, ProtocolError> {
+    if envelope.to != recipient.user_id() && !owns(&envelope.to) {
         return Err(ProtocolError::WrongRecipient);
     }
     if envelope.ciphertext.len() > MAX_CIPHERTEXT_BYTES {

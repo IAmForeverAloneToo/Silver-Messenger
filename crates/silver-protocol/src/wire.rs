@@ -65,6 +65,26 @@ pub mod feature {
     /// bundles to an account's `LookupResult` (`docs/PROTOCOL.md` section
     /// 14). Without it, clients link no devices.
     pub const DEVICES: &str = "devices";
+    /// The relay keeps private mailbox addresses (`AddrCreate`,
+    /// `Subscribe`, `AddrDelete`) on the anonymous connection and routes
+    /// an envelope whose `to` is one of them to its mailbox
+    /// (`docs/PROTOCOL.md` section 7.6). Without it, clients send to
+    /// device ids only.
+    pub const ADDRESSES: &str = "addresses";
+}
+
+/// Most addresses one `Subscribe` frame may name; a client with more
+/// sends several frames.
+pub const MAX_SUBSCRIBE_BATCH: usize = 256;
+
+/// One entry of a `Subscribe` frame: an address and the signature by its
+/// fetch key over the relay's host, the connection's challenge nonce and
+/// the address ([`crate::address::FetchKey::subscribe`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressProof {
+    pub addr: UserId,
+    #[serde(with = "b64_array")]
+    pub sig: [u8; 64],
 }
 
 /// One key package on deposit, as the relay stores it: opaque bytes with
@@ -197,6 +217,31 @@ pub enum ClientFrame {
         token: [u8; 32],
         #[serde(with = "b64_array")]
         next: [u8; 32],
+    },
+    /// Register the mailbox address `addr`, read only by whoever holds the
+    /// secret half of the fetch key `key` (section 7.6). Anonymous
+    /// connections only, on relays advertising [`feature::ADDRESSES`].
+    AddrCreate {
+        addr: UserId,
+        key: UserId,
+    },
+    /// Have the relay deliver what is queued at these addresses on this
+    /// connection, as it delivers an identity's mail on its own: `host` is
+    /// the relay's host name as the client reached it, normalised, and
+    /// each proof signs it with the challenge nonce of this connection.
+    /// At most [`MAX_SUBSCRIBE_BATCH`] entries. Anonymous connections only.
+    Subscribe {
+        host: String,
+        addrs: Vec<AddressProof>,
+    },
+    /// Delete the address `addr` and everything queued at it; `sig` is
+    /// its fetch key's delete signature over `host`, this connection's
+    /// nonce and the address. Anonymous connections only.
+    AddrDelete {
+        host: String,
+        addr: UserId,
+        #[serde(with = "b64_array")]
+        sig: [u8; 64],
     },
     Ping,
 }
@@ -361,6 +406,23 @@ pub enum ServerFrame {
         code: ErrorCode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u64>,
+    },
+    /// `AddrCreate` or `AddrDelete` for `addr` succeeded.
+    AddrOk {
+        addr: UserId,
+    },
+    /// An `AddrCreate`, `AddrDelete` or one entry of a `Subscribe` was
+    /// refused: `exists`, `not_found`, `bad_signature`, `rate_limited`,
+    /// `storage_full`, `forbidden` or `malformed`.
+    AddrRejected {
+        addr: UserId,
+        code: ErrorCode,
+        message: String,
+    },
+    /// Answers `Subscribe`, after an `AddrRejected` for each entry that
+    /// was refused: how many of its addresses this connection now reads.
+    Subscribed {
+        count: u32,
     },
     Pong,
     Error {

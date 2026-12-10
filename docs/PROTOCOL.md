@@ -162,7 +162,12 @@ plaintext    = IK_A.public (32) || signature (64) || body
 ciphertext   = XChaCha20-Poly1305(key, nonce, plaintext, aad = to (32) || EK_env.public (32))
 ```
 
-`to` and `IK_A.public` are the raw 32-byte keys. The recipient decrypts,
+`to` and `IK_A.public` are the raw 32-byte keys. `to` is the recipient
+device's id, or a mailbox address that device made and gave the sender
+(7.6); the sealing is the same either way, keyed to the device's
+`IKdh` whatever `to` says, and the recipient opens an envelope whose `to`
+is its own id or one of its own addresses and nothing else. The relay
+sees only the 32 bytes, and an address names nobody. The recipient decrypts,
 splits off the sender id and signature, verifies the signature with the
 sender id, and only then decodes the body. Because the signature covers
 `to`, the ephemeral key and the nonce, an envelope cannot be re-addressed or
@@ -332,6 +337,7 @@ the relay does not learn which clients have which features.
 | `edits` | Understands `edit` and `delete` content (4.7). Advertised always from 0.10.0. |
 | `reactions` | Understands `reaction` content (4.7). Advertised always from 0.10.0. |
 | `timers` | Understands `timer` content (4.7). Advertised always from 0.10.0. |
+| `addresses` | Understands `address` content and reads its mailbox addresses (4.8, 7.6). Advertised while the client keeps addresses, reads them on the anonymous connection, and its relay offers `addresses` and `anonymous_send`. |
 
 ### 4.4 Receipts
 
@@ -507,6 +513,48 @@ contact whose last message did not advertise it says so to its user
 instead. A timer is then set on the sender's side alone, where it still
 removes that side's copies on time. In groups the gate is a leaf
 capability (13.1).
+
+### 4.8 Mailbox addresses
+
+```json
+{ "type": "address", "addr": "<b58 address>", "ask": true }
+```
+
+A device hands one device of a contact the mailbox address it made for
+it on the relay (7.6): from then on the contact's device seals what it
+sends this device with `to` set to `addr` instead of this device's id.
+`ask` (absent is `false`) asks the device for its own address in
+return, which it sends with its address for this device, making one
+first if it has none. Sent only to devices whose last `caps` named
+`addresses`, inside a session, unpadded beyond the body's own padding,
+and shown to nobody: it is not a message.
+
+* **Who is given one.** Each device of each contact, once a message
+  from that device has advertised `addresses`. A stranger is given
+  none: a request stays on the identity mailbox, where declining and
+  blocking work as before, and the requester is given an address only
+  once they are a contact. An `address` from a stranger is ignored.
+* **One per device.** A device keeps, per contact device, the address
+  it made for it and the address it was given by it. A newer `address`
+  from the same device replaces the one held.
+* **Making it first.** A device sends `address` only once the relay
+  has answered `addr_ok` for it, so a contact never seals to an address
+  that is not there yet.
+* **When it is gone.** A `rejected` `not_found` for an envelope sealed
+  to an address means the address is gone. The sender forgets the
+  address, sends the same message to the device's id under the same
+  envelope id (it seals both at once and keeps the second until the
+  relay has taken the first), and asks the device for a new address.
+* **A fresh session.** When a contact device starts a new session with
+  this one (5), it may be a reinstall or a restore, which keeps none of
+  the addresses it made; the address it gave is forgotten and asked for
+  again. A device's address seed and its addresses are not in a backup.
+* **Blocking.** Blocking a contact deletes, on the relay, every address
+  made for their devices (`addr_delete`), so what they send there is
+  refused rather than stored; their client then falls back to the
+  device's id, where blocking works as it always has. A device that is
+  revoked (14.2) or turns out to be gone loses its addresses the same
+  way.
 
 ## 5. Session establishment (X3DH, and PQXDH from v3)
 
@@ -713,6 +761,9 @@ first.
 | `key_package` | `user_id` | Ask for one of `user_id`'s key packages (13.4). Only from a connection that deposited its own; rate limited with `lookup`. |
 | `group_create` | `group`, `epoch`, `next` | Create the epoch sequencer entry of a group (13.5). On any connection. |
 | `group_commit` | `group`, `epoch`, `token`, `next` | Move a group's sequencer entry on by one epoch (13.5). On any connection. |
+| `addr_create` | `addr`, `key` | Register the mailbox address `addr`, read with the fetch key whose public half is `key` (7.6). Anonymous connections only. |
+| `subscribe` | `host`, `addrs` (a list of `{addr, sig}`) | Read these addresses on this connection (7.6); at most 256 a frame. Anonymous connections only. |
+| `addr_delete` | `host`, `addr`, `sig` | Delete an address and everything queued at it (7.6). Anonymous connections only. |
 | `ping` | | |
 
 ### Relay → client
@@ -735,8 +786,11 @@ first.
 | `key_package_result` | `user_id`, `package` (or `null`), `last_resort`? | Answers `key_package`: one package, with `last_resort: true` when it is the one handed out again and again (13.4). |
 | `group_state` | `group`, `epoch` | Answers `group_create` or `group_commit`: the entry stands at `epoch` (13.5). |
 | `group_rejected` | `group`, `code`, `epoch`? | The sequencer refused: `stale` (with the epoch it stands at), `not_found`, `exists` (with the epoch), `forbidden`, `rate_limited` (13.5). |
+| `addr_ok` | `addr` | Answers `addr_create` or `addr_delete`: done (7.6). |
+| `addr_rejected` | `addr`, `code`, `message` | Answers an `addr_create`, an `addr_delete` or one entry of a `subscribe` that was refused: `exists`, `not_found`, `bad_signature`, `rate_limited`, `storage_full`, `forbidden` (7.6). |
+| `subscribed` | `count` | Answers `subscribe`, after an `addr_rejected` for each entry refused: how many of its addresses the connection now reads (7.6). |
 | `pong` | | |
-| `error` | `code`, `message` | Answers a frame other than `send`, `blob_put`, `blob_get`, `group_create` and `group_commit`, or reports a broken connection state. |
+| `error` | `code`, `message` | Answers a frame other than `send`, `blob_put`, `blob_get`, `group_create`, `group_commit`, `addr_create` and `addr_delete`, or reports a broken connection state. |
 
 Error codes: `unauthenticated`, `bad_signature`, `malformed`, `too_large`,
 `forbidden`, `mailbox_full`, `rate_limited`, `invite_required`,
@@ -804,10 +858,13 @@ the owner tops the deposit up on its next connection.
 
 On a relay advertising `anonymous_send`, a connection may answer the
 `challenge` with a `send`, `blob_put`, `blob_get`, `group_create` or
-`group_commit` frame instead of `auth`. The connection then accepts only
-those five and `ping`, answered as on an authenticated connection, under
-its own rate limits (30 `send` and 600 chunks per minute by default; the
-two group frames count as `send`). It never learns who the sender is.
+`group_commit` frame instead of `auth`, or, on a relay advertising
+`addresses`, an `addr_create`, `subscribe` or `addr_delete` (7.6). The
+connection then accepts only those and `ping`, and `ack` for what it
+was delivered at an address, answered as on an authenticated connection,
+under its own rate limits (30 `send` and 600 chunks per minute by
+default; the two group frames and `addr_delete` count as `send`). It
+never learns who the sender is.
 A client uses one such connection for all its submissions, uploads and
 downloads, and its authenticated connection for everything else; for TLS
 the submission connection disables session resumption so the two cannot
@@ -824,6 +881,7 @@ be linked through a resumed session.
 | `lifecycle` | The relay accepts `revoke` and `succeed`, keeps the statements, refuses to publish a revoked identity, and attaches the statements to `lookup_result` (section 10). Absent on relays before 0.8.0; contacts then learn only from the copy pushed inside a message. |
 | `transparency` | The relay keeps the hash-chained log of section 11, tells its head in `auth_ok` and `lookup_result`, and answers `log_since`. Absent on relays before 0.8.0; clients then check nothing against a log and send no `head` in their bodies. |
 | `groups` | The relay keeps MLS key packages on deposit and hands them out (`key_packages`, `key_package`) and runs the group epoch sequencer (`group_create`, `group_commit`), section 13. Absent on relays before 0.9.0; clients then show groups as unavailable on that relay. |
+| `addresses` | The relay keeps mailbox addresses (7.6): `addr_create`, `subscribe` and `addr_delete` on the anonymous connection, and envelopes to an address queued at it. Offered only with `anonymous_send`; absent on older relays and on one whose operator turned addresses off. |
 | `devices` | The relay keeps the device list and the device certificate in bundles, verifies a device's claim on `publish`, answers `revoke_device` and cuts a revoked device off, and attaches the linked devices' bundles and the device revocations to `lookup_result` (section 14). Absent on relays before 0.9.0, which drop the device fields of a bundle; clients then link no devices. |
 
 A relay without the field is a v1 relay: it stores bundles as v1 (dropping
@@ -887,6 +945,14 @@ its hourly registrations, so it cannot be guessed at frame speed.
   registrations an hour; 100 000 sequencer entries in total, each
   retired after 180 days without a commit and dropped 180 days after
   that (13.5).
+* **Mailbox addresses** (7.6): 200 created an hour per client address
+  (a repeated `addr_create` for an address with the same key costs
+  nothing), 1 000 000 in total (`storage_full` beyond it); 500 queued
+  envelopes or 8 MiB per address, against the same 4 GiB over every
+  mailbox; an address no `send` or `subscribe` has touched for 30 days
+  is deleted with what it holds; 2000 addresses read per connection;
+  `subscribe` frames 10 at once and then one a second per connection
+  (`error` `rate_limited` beyond it).
 * **Devices** (section 14): at most 8 linked devices per account; a
   device registers as an identity, against the address's 20
   registrations an hour and the cap on identities; a `revoke_device`
@@ -924,6 +990,78 @@ without the key from the same message.
   as `blob_chunk` in index order.
 * Chunks and the message that names them expire independently; a client
   that fetches late may find the message but not the blob.
+
+### 7.6 Mailbox addresses
+
+A relay advertising `addresses` keeps, beside each identity's mailbox,
+mailboxes under addresses that name nobody: a device makes one for each
+device of each contact (4.8), on a connection that never logs in, and
+reads them there. Envelopes for the device are stored under the
+addresses, so the relay's database, and a backup of it, no longer says
+who each message is for. What the relay can still learn while it runs,
+from the network addresses connections come from and from timing, is in
+`THREAT_MODEL.md`.
+
+**An address** is 32 bytes written as an id is, base58: the public key
+of an Ed25519 key pair drawn for the purpose and thrown away, so it is
+a valid point and travels in `to`, and is owned by no key anyone holds.
+Each has a **fetch key**, an Ed25519 key pair, derived from the device's
+32-byte address seed for the address's index `i`:
+
+```text
+fetch_seed_i = HKDF-SHA256(salt = none, ikm = address_seed,
+                 info = "silver-messenger/v1/address-key" || be32(i))   -> 32 bytes
+fetch_key_i  = Ed25519 key pair from the seed fetch_seed_i
+```
+
+The addresses are drawn rather than derived, so learning one fetch key
+says nothing about any other address.
+
+**Proofs.** Reading or deleting an address takes a signature by its
+fetch key over the relay's host name as the client reached it
+(normalised as for the bound login, 7), the connection's 32-byte
+challenge nonce and the address:
+
+```text
+message = host || nonce (32) || addr (32)
+sig     = sign_fetch_key("silver-messenger/v1/address-subscribe", message)   for subscribe
+        = sign_fetch_key("silver-messenger/v1/address-delete", message)      for addr_delete
+```
+
+`sign` is the domain-separated signature of section 1. The nonce binds
+a proof to one connection and the host to one relay; the domains keep a
+subscription from deleting anything.
+
+**Frames**, on the anonymous connection only (on an authenticated one
+each is answered `error` `forbidden`):
+
+* `addr_create` registers `addr` with the fetch key's public half
+  `key`, answered `addr_ok`. Repeated with the same key it is answered
+  `addr_ok` again and charged nothing, so a client whose answer was lost
+  asks again. Refused `exists` when another key holds the address or an
+  identity has published under that id; `rate_limited` or
+  `storage_full` under 7.4; `forbidden` when the relay keeps none.
+  Conversely a `publish` of a new identity whose id is an address is
+  refused `exists`.
+* `subscribe` names up to 256 addresses with their proofs. Each that
+  does not verify is answered `addr_rejected` (`not_found`,
+  `bad_signature`, or `rate_limited` once the connection reads 2000);
+  then `subscribed` says how many the connection now reads. A `host` the
+  relay does not answer to fails the whole frame, `error`
+  `bad_signature`. The relay then delivers what is queued at each
+  address on this connection as `deliver`, in mailbox order, up to 16
+  unacknowledged per address and 64 per connection, and what arrives
+  later as it arrives; the client acknowledges each with `ack` on the
+  same connection. A later connection that proves the same address
+  takes it over; the earlier one is simply sent nothing more of it.
+  Subscribing counts as using the address.
+* `addr_delete` deletes the address and everything queued at it,
+  answered `addr_ok`, or `addr_rejected` `not_found` or `bad_signature`.
+
+**Routing.** A `send` whose `to` is an address is queued at it, within
+the address's own quota (7.4), and counts as using it; one whose `to` is
+neither an address nor an identity with a bundle is refused `not_found`,
+as before, and so is one to a deleted address.
 
 ## 8. Client behaviour that affects interoperability
 
@@ -1365,7 +1503,8 @@ the group extensions, link keys, join proofs and sequencer token
 hashes of section 13 (the MLS messages themselves are RFC 9420's, with
 its own vectors), and the device certificates, lists and revocations,
 the link key, a provisioning message and a certificate as leaf bytes of
-section 14. Each case gives its inputs, every intermediate value on the way
+section 14, and the mailbox address fetch keys, proofs, an envelope sealed
+to an address and the `address` body of sections 4.8 and 7.6. Each case gives its inputs, every intermediate value on the way
 (each Diffie–Hellman output, each KDF input and output, each AEAD's
 associated data, the exact bytes under each signature) and its outputs.
 Where an operation draws randomness the vector fixes it with a seeded

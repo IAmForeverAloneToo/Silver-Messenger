@@ -8,6 +8,7 @@
 //!   authenticates, publishes our key bundle, decrypts inbound envelopes and
 //!   reports everything as [`ClientEvent`]s.
 
+pub mod addresses;
 pub mod backup;
 pub mod connection;
 pub mod cover;
@@ -33,6 +34,7 @@ pub mod transparency;
 pub mod update;
 pub mod vault;
 
+pub use addresses::{AddressBook, SharedAddresses};
 pub use backup::{BackupPayload, export_backup, import_backup, read_backup};
 pub use connection::{
     Client, ClientError, ClientEvent, DEFAULT_RELAY_URL, Delivery, KeyPackageStatus, Lookup,

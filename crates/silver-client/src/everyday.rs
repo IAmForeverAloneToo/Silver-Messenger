@@ -22,6 +22,7 @@ pub fn needs_capability(content: &Content) -> Option<&'static str> {
         Content::Edit { .. } | Content::Delete { .. } => Some(capability::EDITS),
         Content::Reaction { .. } => Some(capability::REACTIONS),
         Content::Timer { .. } => Some(capability::TIMERS),
+        Content::Address { .. } => Some(capability::ADDRESSES),
         _ => None,
     }
 }

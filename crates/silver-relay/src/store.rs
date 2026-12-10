@@ -107,8 +107,55 @@ pub(crate) const DEVICE_REVOCATIONS: TableDefinition<&[u8], &[u8]> =
 /// finds the ones it issued without a walk of the table.
 pub(crate) const DEVICE_REVOCATIONS_BY_ACCOUNT: TableDefinition<(&[u8], &[u8]), ()> =
     TableDefinition::new("device_revocations_by_account");
+/// `address -> AddressEntry JSON`: the private mailbox addresses
+/// (`docs/PROTOCOL.md` section 7.6), each with the public half of the key
+/// that reads it. Nothing here names an identity, a client address or
+/// another address; what is queued at one sits in `MAILBOX` under
+/// [`address_mailbox`].
+pub(crate) const ADDRESSES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addresses");
 /// The next deposit sequence number for key packages.
 const NEXT_KEY_PACKAGE: &str = "next_key_package";
+
+/// The first byte of an address's key in `MAILBOX`, `BY_ID` and `USAGE`.
+/// An identity's key there is its 32 id bytes and an address's is this
+/// byte and its 32 bytes, so the two can never name the same mailbox,
+/// whatever value an address is given.
+pub const ADDRESS_MAILBOX_PREFIX: u8 = 1;
+
+/// The key the mail queued at `address` is kept under.
+pub fn address_mailbox(address: &UserId) -> [u8; 33] {
+    let mut key = [ADDRESS_MAILBOX_PREFIX; 33];
+    key[1..].copy_from_slice(address.as_bytes());
+    key
+}
+
+/// Whether `key` is a mailbox key of either kind: an identity's 32 bytes,
+/// or an address's 33.
+fn is_mailbox_key(key: &[u8]) -> bool {
+    key.len() == 32 || (key.len() == 33 && key[0] == ADDRESS_MAILBOX_PREFIX)
+}
+
+/// A private mailbox address as the relay keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AddressEntry {
+    /// The public half of the key that subscribes to and deletes it.
+    pub key: UserId,
+    pub created_at_ms: u64,
+    /// The last send to it or subscription to it, to the hour; an address
+    /// unused for the message lifetime is deleted with whatever it holds.
+    pub used_at_ms: u64,
+}
+
+/// What `create_address` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressCreated {
+    /// Created, or already there with the same key (a repeated create).
+    Created,
+    /// Taken: by an address with another key, or by an identity.
+    Exists,
+    /// The relay holds as many addresses as it will.
+    Full,
+}
 /// Bundles that carry `device_of`: linked devices, counted for the
 /// metrics as bundles come and go rather than by a walk at every scrape.
 const DEVICES: &str = "devices";
@@ -339,6 +386,8 @@ pub enum Enqueue {
     MailboxFull,
     /// The relay holds as much queued mail as it will.
     StorageFull,
+    /// The address it was sent to does not exist (any longer).
+    NoAddress,
 }
 
 /// A ban on an address or an identity, as the administrator set it.
@@ -386,6 +435,9 @@ pub struct Stats {
     /// Device revocations held, which nothing removes.
     #[serde(default)]
     pub device_revocations: u64,
+    /// Private mailbox addresses (`docs/PROTOCOL.md` section 7.6).
+    #[serde(default)]
+    pub addresses: u64,
 }
 
 /// What one pass over the group sequencer's entries changed.
@@ -631,6 +683,7 @@ impl Store {
         txn.open_table(GROUPS)?;
         txn.open_table(DEVICE_REVOCATIONS)?;
         txn.open_table(DEVICE_REVOCATIONS_BY_ACCOUNT)?;
+        txn.open_table(ADDRESSES)?;
         Ok(())
     }
 
@@ -1010,6 +1063,54 @@ impl Store {
         txn.commit()?;
         Ok(())
     }
+}
+
+/// Note `address` as used at `now_ms`; `false` when there is no such
+/// address.
+fn touch_address(
+    txn: &redb::WriteTransaction,
+    address: &UserId,
+    now_ms: u64,
+) -> anyhow::Result<bool> {
+    let mut table = txn.open_table(ADDRESSES)?;
+    let id = address.as_bytes().as_slice();
+    let Some(mut entry) = table
+        .get(id)?
+        .map(|g| serde_json::from_slice::<AddressEntry>(g.value()))
+        .transpose()
+        .context("stored address is unreadable")?
+    else {
+        return Ok(false);
+    };
+    // Written down to the hour: an address in steady use is not rewritten
+    // on every message for nothing, and its lifetime is counted in days.
+    if now_ms.saturating_sub(entry.used_at_ms) >= ADDRESS_TOUCH_MS {
+        entry.used_at_ms = now_ms;
+        table.insert(id, serde_json::to_vec(&entry)?.as_slice())?;
+    }
+    Ok(true)
+}
+
+/// How stale an address's last use may be before using it writes the new
+/// time down.
+const ADDRESS_TOUCH_MS: u64 = 60 * 60 * 1000;
+
+/// Delete `address` and its mail inside `txn`; how many envelopes went,
+/// or `None` when it was not there.
+fn delete_address_in(
+    txn: &redb::WriteTransaction,
+    address: &UserId,
+) -> anyhow::Result<Option<u64>> {
+    if txn
+        .open_table(ADDRESSES)?
+        .remove(address.as_bytes().as_slice())?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let mut removed = Removed::default();
+    remove_user_data(txn, &address_mailbox(address), &mut removed)?;
+    Ok(Some(removed.messages))
 }
 
 /// Everything kept for `key` but its bundle: the mailbox, the prekey
@@ -1904,12 +2005,37 @@ impl Store {
         now_ms: u64,
         limits: Limits,
     ) -> anyhow::Result<Enqueue> {
+        self.enqueue_in(envelope.to.as_bytes(), envelope, now_ms, limits)
+    }
+
+    /// Queue an envelope at the address its `to` names, under `limits`,
+    /// and note the address as used. [`Enqueue::NoAddress`] when there is
+    /// no such address: checked in the same transaction as the write, so
+    /// mail cannot land in a mailbox deleted a moment before.
+    pub fn enqueue_at_address(
+        &self,
+        envelope: &Envelope,
+        now_ms: u64,
+        limits: Limits,
+    ) -> anyhow::Result<Enqueue> {
+        self.enqueue_in(&address_mailbox(&envelope.to), envelope, now_ms, limits)
+    }
+
+    fn enqueue_in(
+        &self,
+        user: &[u8],
+        envelope: &Envelope,
+        now_ms: u64,
+        limits: Limits,
+    ) -> anyhow::Result<Enqueue> {
         let mut value = now_ms.to_be_bytes().to_vec();
         serde_json::to_writer(&mut value, envelope)?;
         let size = value.len() as u64;
-        let user = envelope.to.as_bytes().as_slice();
 
         let txn = self.db.begin_write()?;
+        if user.len() == 33 && !touch_address(&txn, &envelope.to, now_ms)? {
+            return Ok(Enqueue::NoAddress);
+        }
         let outcome = {
             let mut by_id = txn.open_table(BY_ID)?;
             if by_id.get(envelope.id.as_str())?.is_some() {
@@ -1976,9 +2102,27 @@ impl Store {
         from: u64,
         limit: usize,
     ) -> anyhow::Result<Vec<(u64, Envelope)>> {
+        self.queued_in(user.as_bytes(), from, limit)
+    }
+
+    /// [`Store::queued_from`] for the mailbox of an address.
+    pub fn queued_at_address(
+        &self,
+        address: &UserId,
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(u64, Envelope)>> {
+        self.queued_in(&address_mailbox(address), from, limit)
+    }
+
+    fn queued_in(
+        &self,
+        user: &[u8],
+        from: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(u64, Envelope)>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(MAILBOX)?;
-        let user = user.as_bytes().as_slice();
         let mut out = Vec::new();
         for item in table.range((user, from)..=(user, u64::MAX))? {
             if out.len() >= limit {
@@ -2001,6 +2145,15 @@ impl Store {
 
     /// Drop an envelope from `user`'s mailbox. Returns whether it was there.
     pub fn ack(&self, user: &UserId, id: &str) -> anyhow::Result<bool> {
+        self.ack_in(user.as_bytes(), id)
+    }
+
+    /// [`Store::ack`] for the mailbox of an address.
+    pub fn ack_at_address(&self, address: &UserId, id: &str) -> anyhow::Result<bool> {
+        self.ack_in(&address_mailbox(address), id)
+    }
+
+    fn ack_in(&self, user: &[u8], id: &str) -> anyhow::Result<bool> {
         // A read first: an id that is not this user's mail changes
         // nothing, and a write transaction commits durably (an fsync, with
         // the single writer held meanwhile) whether or not it wrote.
@@ -2009,7 +2162,7 @@ impl Store {
             let mine = txn
                 .open_table(BY_ID)?
                 .get(id)?
-                .is_some_and(|g| g.value().0 == user.as_bytes());
+                .is_some_and(|g| g.value().0 == user);
             if !mine {
                 return Ok(false);
             }
@@ -2022,7 +2175,7 @@ impl Store {
                 (owner.to_vec(), seq)
             });
             match target {
-                Some((owner, seq)) if owner.as_slice() == user.as_bytes() => {
+                Some((owner, seq)) if owner.as_slice() == user => {
                     by_id.remove(id)?;
                     let mut mailbox = txn.open_table(MAILBOX)?;
                     let size = mailbox
@@ -2039,6 +2192,114 @@ impl Store {
         };
         txn.commit()?;
         Ok(removed)
+    }
+
+    /// Register `address`, read with `key`. Refused as taken when an
+    /// identity has that id or another key holds the address, and when
+    /// `max` addresses (0 for no cap) are kept already. Creating one that
+    /// exists with the same key is a no-op, so a client may repeat a
+    /// create whose answer it lost.
+    pub fn create_address(
+        &self,
+        address: &UserId,
+        key: &UserId,
+        now_ms: u64,
+        max: u64,
+    ) -> anyhow::Result<AddressCreated> {
+        let id = address.as_bytes().as_slice();
+        let txn = self.db.begin_write()?;
+        let outcome = {
+            let mut table = txn.open_table(ADDRESSES)?;
+            let existing: Option<AddressEntry> = table
+                .get(id)?
+                .map(|g| serde_json::from_slice(g.value()))
+                .transpose()
+                .context("stored address is unreadable")?;
+            match existing {
+                Some(entry) if entry.key == *key => AddressCreated::Created,
+                Some(_) => AddressCreated::Exists,
+                None if txn.open_table(BUNDLES)?.get(id)?.is_some() => AddressCreated::Exists,
+                None if max > 0 && table.len()? >= max => AddressCreated::Full,
+                None => {
+                    let entry = AddressEntry {
+                        key: *key,
+                        created_at_ms: now_ms,
+                        used_at_ms: now_ms,
+                    };
+                    table.insert(id, serde_json::to_vec(&entry)?.as_slice())?;
+                    AddressCreated::Created
+                }
+            }
+        };
+        txn.commit()?;
+        Ok(outcome)
+    }
+
+    /// The address as kept, if it is.
+    pub fn address(&self, address: &UserId) -> anyhow::Result<Option<AddressEntry>> {
+        let txn = self.db.begin_read()?;
+        txn.open_table(ADDRESSES)?
+            .get(address.as_bytes().as_slice())?
+            .map(|g| serde_json::from_slice(g.value()))
+            .transpose()
+            .context("stored address is unreadable")
+    }
+
+    /// Note these addresses as used now (a connection subscribed to them),
+    /// so they are not taken for abandoned. One transaction for all.
+    pub fn touch_addresses(&self, addresses: &[UserId], now_ms: u64) -> anyhow::Result<()> {
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        for address in addresses {
+            touch_address(&txn, address, now_ms)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Delete `address` and everything queued at it. Returns how many
+    /// envelopes went with it, or `None` when there was no such address.
+    pub fn delete_address(&self, address: &UserId) -> anyhow::Result<Option<u64>> {
+        let txn = self.db.begin_write()?;
+        let removed = delete_address_in(&txn, address)?;
+        txn.commit()?;
+        Ok(removed)
+    }
+
+    /// Delete every address unused since `cutoff_ms`, with what it holds:
+    /// abandoned ones, those of devices that were revoked or reinstalled,
+    /// and those whose owner deleted them while offline. Returns how many.
+    pub fn expire_addresses(&self, cutoff_ms: u64) -> anyhow::Result<usize> {
+        let txn = self.db.begin_write()?;
+        let stale = {
+            let table = txn.open_table(ADDRESSES)?;
+            let mut stale = Vec::new();
+            for item in table.iter()? {
+                let (key, value) = item?;
+                let entry: AddressEntry = serde_json::from_slice(value.value())
+                    .context("stored address is unreadable")?;
+                if entry.used_at_ms < cutoff_ms {
+                    let bytes: [u8; 32] = key
+                        .value()
+                        .try_into()
+                        .context("an address is filed under a key of the wrong length")?;
+                    stale.push(UserId::from_bytes(bytes)?);
+                }
+            }
+            stale
+        };
+        for address in &stale {
+            delete_address_in(&txn, address)?;
+        }
+        txn.commit()?;
+        Ok(stale.len())
+    }
+
+    pub fn address_count(&self) -> anyhow::Result<u64> {
+        let txn = self.db.begin_read()?;
+        Ok(txn.open_table(ADDRESSES)?.len()?)
     }
 
     /// Delete every envelope received before `cutoff_ms`. Returns how many.
@@ -2131,7 +2392,9 @@ impl Store {
             .map(|g| g.value())
             .unwrap_or(0);
         let device_revocations = txn.open_table(DEVICE_REVOCATIONS)?.len()?;
+        let addresses = txn.open_table(ADDRESSES)?.len()?;
         let mut stats = Stats {
+            addresses,
             bundles,
             blobs,
             blob_bytes,
@@ -2294,16 +2557,20 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> anyhow::Result<()>
 
     // The mailboxes: what each recipient holds, the total, and the next
     // sequence number past every one in use.
-    let mut usage: std::collections::BTreeMap<[u8; 32], (u64, u64)> = Default::default();
+    let mut usage: std::collections::BTreeMap<Vec<u8>, (u64, u64)> = Default::default();
     let mut total = 0u64;
     let mut next_seq = 0u64;
     let mut queued = HashSet::new();
     for item in txn.open_table(MAILBOX)?.iter()? {
         let (key, value) = item?;
         let (user, seq) = key.value();
-        let user = id_of(user, "a queued message")?;
+        anyhow::ensure!(
+            is_mailbox_key(user),
+            "a queued message is filed under a key that is neither an identity nor an address"
+        );
+        let user = user.to_vec();
         let size = value.value().len() as u64;
-        let held = usage.entry(user).or_default();
+        let held = usage.entry(user.clone()).or_default();
         held.0 += 1;
         held.1 += size;
         total += size;
@@ -2315,10 +2582,7 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> anyhow::Result<()>
         let mut wrong = Vec::new();
         for item in table.iter()? {
             let (user, held) = item?;
-            let counted = <[u8; 32]>::try_from(user.value())
-                .ok()
-                .and_then(|user| usage.get(&user).copied())
-                .unwrap_or((0, 0));
+            let counted = usage.get(user.value()).copied().unwrap_or((0, 0));
             if held.value() != counted {
                 wrong.push(user.value().to_vec());
             }
@@ -2338,7 +2602,7 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> anyhow::Result<()>
     for item in txn.open_table(BY_ID)?.iter()? {
         let (id, place) = item?;
         let (user, seq) = place.value();
-        let known = <[u8; 32]>::try_from(user).is_ok_and(|user| queued.contains(&(user, seq)));
+        let known = queued.contains(&(user.to_vec(), seq));
         if !known {
             dangling.push(id.value().to_owned());
         }
@@ -2395,6 +2659,16 @@ pub(crate) fn check_restored(txn: &redb::WriteTransaction) -> anyhow::Result<()>
                 blobs.insert(id.as_str(), serde_json::to_vec(meta)?.as_slice())?;
             }
         }
+    }
+
+    // Addresses: filed under the address they are, holding a key that is
+    // a valid point (checked as the entry is decoded).
+    for item in txn.open_table(ADDRESSES)?.iter()? {
+        let (key, value) = item?;
+        let _: AddressEntry =
+            serde_json::from_slice(value.value()).context("a stored address is unreadable")?;
+        UserId::from_bytes(id_of(key.value(), "an address")?)
+            .map_err(|_| anyhow::anyhow!("an address is filed under a key that is no address"))?;
     }
 
     let mut next_key_package = 0u64;
@@ -2464,6 +2738,149 @@ fn decode_entry(bytes: &[u8]) -> anyhow::Result<(u64, Envelope)> {
 mod tests {
     use super::*;
     use silver_protocol::{Content, Identity, PqPrekeySecret, seal};
+
+    fn mail_at(address: UserId, text: &str) -> Envelope {
+        let (alice, bob) = (Identity::generate(), Identity::generate());
+        silver_protocol::envelope::seal_bytes_at(
+            &alice,
+            &bob.key_bundle(),
+            address,
+            text.as_bytes(),
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn addresses_are_made_once_kept_apart_from_identities_and_capped() {
+        let store = Store::in_memory().unwrap();
+        let (address, key, other) = (
+            silver_protocol::address::new_address(),
+            Identity::generate().user_id(),
+            Identity::generate().user_id(),
+        );
+        assert_eq!(
+            store.create_address(&address, &key, 1, 2).unwrap(),
+            AddressCreated::Created
+        );
+        // The same again is the same answer; another key is refused.
+        assert_eq!(
+            store.create_address(&address, &key, 1, 2).unwrap(),
+            AddressCreated::Created
+        );
+        assert_eq!(
+            store.create_address(&address, &other, 1, 2).unwrap(),
+            AddressCreated::Exists
+        );
+        // An identity's id is not an address to be had.
+        let bob = Identity::generate();
+        store.put_bundle(&bob.key_bundle()).unwrap();
+        assert_eq!(
+            store.create_address(&bob.user_id(), &key, 1, 2).unwrap(),
+            AddressCreated::Exists
+        );
+        let second = silver_protocol::address::new_address();
+        assert_eq!(
+            store.create_address(&second, &key, 1, 2).unwrap(),
+            AddressCreated::Created
+        );
+        assert_eq!(
+            store
+                .create_address(&silver_protocol::address::new_address(), &key, 1, 2)
+                .unwrap(),
+            AddressCreated::Full
+        );
+        assert_eq!(store.address_count().unwrap(), 2);
+        assert_eq!(store.stats().unwrap().addresses, 2);
+        assert_eq!(store.address(&address).unwrap().unwrap().key, key);
+    }
+
+    #[test]
+    fn mail_at_an_address_is_its_own_queue_and_goes_with_it() {
+        let store = Store::in_memory().unwrap();
+        let address = silver_protocol::address::new_address();
+        let limits = Limits {
+            max_messages: 2,
+            ..Limits::default()
+        };
+        // No address, no mail; and none is filed under an identity.
+        assert_eq!(
+            store
+                .enqueue_at_address(&mail_at(address, "early"), 1, limits)
+                .unwrap(),
+            Enqueue::NoAddress
+        );
+        store
+            .create_address(&address, &Identity::generate().user_id(), 1, 0)
+            .unwrap();
+        let (first, second) = (mail_at(address, "one"), mail_at(address, "two"));
+        for envelope in [&first, &second] {
+            assert_eq!(
+                store.enqueue_at_address(envelope, 2, limits).unwrap(),
+                Enqueue::Stored
+            );
+        }
+        assert_eq!(
+            store.enqueue_at_address(&first, 2, limits).unwrap(),
+            Enqueue::Duplicate
+        );
+        assert_eq!(
+            store
+                .enqueue_at_address(&mail_at(address, "three"), 2, limits)
+                .unwrap(),
+            Enqueue::MailboxFull
+        );
+        assert_eq!(store.queued_count(&address).unwrap(), 0);
+        assert!(store.queued(&address).unwrap().is_empty());
+        let waiting = store.queued_at_address(&address, 0, 10).unwrap();
+        assert_eq!(
+            waiting
+                .iter()
+                .map(|(_, e)| e.id.clone())
+                .collect::<Vec<_>>(),
+            vec![first.id.clone(), second.id.clone()]
+        );
+        // Paged from where the reader stands.
+        let rest = store
+            .queued_at_address(&address, waiting[0].0 + 1, 10)
+            .unwrap();
+        assert_eq!(rest.len(), 1);
+        assert!(store.ack_at_address(&address, &first.id).unwrap());
+        assert!(!store.ack(&address, &second.id).unwrap());
+        assert_eq!(store.stats().unwrap().messages, 1);
+        assert_eq!(store.delete_address(&address).unwrap(), Some(1));
+        assert_eq!(store.delete_address(&address).unwrap(), None);
+        assert_eq!(store.stats().unwrap().messages, 0);
+        assert!(store.queued_at_address(&address, 0, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unused_addresses_expire_and_used_ones_stay() {
+        let store = Store::in_memory().unwrap();
+        let key = Identity::generate().user_id();
+        let (idle, read, written) = (
+            silver_protocol::address::new_address(),
+            silver_protocol::address::new_address(),
+            silver_protocol::address::new_address(),
+        );
+        for address in [&idle, &read, &written] {
+            store.create_address(address, &key, 0, 0).unwrap();
+        }
+        let day = 24 * 60 * 60 * 1000;
+        store.touch_addresses(&[read], 10 * day).unwrap();
+        store
+            .enqueue_at_address(&mail_at(written, "kept"), 10 * day, Limits::default())
+            .unwrap();
+        store
+            .enqueue_at_address(&mail_at(idle, "lost"), 1, Limits::default())
+            .unwrap();
+        assert_eq!(store.expire_addresses(5 * day).unwrap(), 1);
+        assert!(store.address(&idle).unwrap().is_none());
+        assert!(store.queued_at_address(&idle, 0, 10).unwrap().is_empty());
+        assert!(store.address(&read).unwrap().is_some());
+        assert!(store.address(&written).unwrap().is_some());
+        assert_eq!(store.stats().unwrap().messages, 1);
+    }
 
     fn package(n: u8, expires_at_ms: u64) -> KeyPackageDeposit {
         KeyPackageDeposit {

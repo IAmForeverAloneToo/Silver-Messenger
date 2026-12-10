@@ -756,6 +756,11 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
             ),
             // Set by the caller, which shares it with the front end.
             contact_keys: None,
+            addresses: Some(
+                silver_client::AddressBook::load(store)
+                    .context("loading the mailbox addresses")?
+                    .shared(),
+            ),
         })
     };
 

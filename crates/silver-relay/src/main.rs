@@ -157,6 +157,23 @@ struct Args {
     #[arg(long, env = "SILVER_RELAY_MAX_GROUPS", default_value_t = Policy::default().max_groups)]
     max_groups: u64,
 
+    /// Private mailbox addresses one client address may create per hour
+    /// (a client makes one for each device of each contact); 0 turns
+    /// addresses off. They need anonymous submission, so they are off
+    /// with --anonymous-sends-per-minute 0 too.
+    #[arg(long, env = "SILVER_RELAY_ADDRESS_CREATIONS_PER_HOUR", default_value_t = Policy::default().address_creations_per_hour)]
+    address_creations_per_hour: u32,
+    /// Mailbox addresses kept at most; 0 for no cap. One unused for
+    /// --message-ttl-days goes, with what it holds.
+    #[arg(long, env = "SILVER_RELAY_MAX_ADDRESSES", default_value_t = Policy::default().max_addresses)]
+    max_addresses: u64,
+    /// Maximum queued messages per mailbox address.
+    #[arg(long, env = "SILVER_RELAY_MAX_ADDRESS_MESSAGES", default_value_t = Policy::default().address_mailbox_messages)]
+    max_address_messages: u64,
+    /// Maximum queued bytes per mailbox address, in MiB.
+    #[arg(long, env = "SILVER_RELAY_MAX_ADDRESS_MIB", default_value_t = Policy::default().address_mailbox_mib)]
+    max_address_mib: u64,
+
     /// Serve TLS on --listen with this certificate chain (PEM); the files
     /// are re-read when they change, so a renewal needs no restart.
     #[arg(
@@ -732,6 +749,10 @@ async fn main() -> anyhow::Result<()> {
         one_time_prekeys_per_user_per_hour: args.one_time_prekeys_per_user_per_hour,
         log_entries_per_user_per_hour: args.log_entries_per_user_per_hour,
         max_groups: args.max_groups,
+        address_creations_per_hour: args.address_creations_per_hour,
+        max_addresses: args.max_addresses,
+        address_mailbox_messages: args.max_address_messages,
+        address_mailbox_mib: args.max_address_mib,
         ..Policy::default()
     };
     if policy.require_bound_auth {
@@ -764,6 +785,17 @@ async fn main() -> anyhow::Result<()> {
     );
     if policy.anonymous_sends_per_minute == 0 {
         info!("anonymous submission is off; senders submit on their own connection");
+    }
+    if policy.addresses() {
+        info!(
+            "mailbox addresses: {} per address per hour, {} at most, {} messages or {} MiB each",
+            policy.address_creations_per_hour,
+            policy.max_addresses,
+            policy.address_mailbox_messages,
+            policy.address_mailbox_mib
+        );
+    } else {
+        info!("mailbox addresses are off; mail is stored under each recipient's id");
     }
     let state = if args.ephemeral {
         info!("running with in-memory state; nothing is persisted");

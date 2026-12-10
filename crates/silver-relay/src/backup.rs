@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::store::{self, SCHEMA, SCHEMA_VERSION, Store};
 
 /// The backup format this relay writes and reads.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 const MAGIC: &[u8] = b"silver-relay-backup\n";
 /// The longest field a record may carry. A blob chunk is 64 KiB and a
 /// mailbox entry well under a megabyte, so this bounds what a corrupt
@@ -175,6 +175,11 @@ enum Record {
         account: Vec<u8>,
         device: Vec<u8>,
     },
+    /// Format 3: private mailbox addresses (after 0.25.0).
+    Address {
+        addr: Vec<u8>,
+        json: Vec<u8>,
+    },
 }
 
 impl Record {
@@ -203,6 +208,7 @@ impl Record {
             Self::Group { .. } => 21,
             Self::DeviceRevocation { .. } => 22,
             Self::DeviceRevocationByAccount { .. } => 23,
+            Self::Address { .. } => 24,
         }
     }
 
@@ -298,6 +304,10 @@ impl Record {
             Self::DeviceRevocationByAccount { account, device } => {
                 put_bytes(w, account)?;
                 put_bytes(w, device)
+            }
+            Self::Address { addr, json } => {
+                put_bytes(w, addr)?;
+                put_bytes(w, json)
             }
         }
     }
@@ -403,6 +413,10 @@ impl Record {
             23 => Self::DeviceRevocationByAccount {
                 account: get_bytes(r)?,
                 device: get_bytes(r)?,
+            },
+            24 => Self::Address {
+                addr: get_bytes(r)?,
+                json: get_bytes(r)?,
             },
             other => bail!("record type {other} is not in backup format {FORMAT}"),
         })
@@ -596,6 +610,13 @@ fn each_record(
             device: device.to_vec(),
         })?;
     }
+    for item in txn.open_table(store::ADDRESSES)?.iter()? {
+        let (k, v) = item?;
+        emit(Record::Address {
+            addr: k.value().to_vec(),
+            json: v.value().to_vec(),
+        })?;
+    }
     Ok(())
 }
 
@@ -624,6 +645,7 @@ struct Tables<'t> {
     groups: Table<'t, &'static [u8], &'static [u8]>,
     device_revocations: Table<'t, &'static [u8], &'static [u8]>,
     device_revocations_by_account: Table<'t, (&'static [u8], &'static [u8]), ()>,
+    addresses: Table<'t, &'static [u8], &'static [u8]>,
 }
 
 impl<'t> Tables<'t> {
@@ -652,6 +674,7 @@ impl<'t> Tables<'t> {
         txn.delete_table(store::GROUPS)?;
         txn.delete_table(store::DEVICE_REVOCATIONS)?;
         txn.delete_table(store::DEVICE_REVOCATIONS_BY_ACCOUNT)?;
+        txn.delete_table(store::ADDRESSES)?;
         Ok(Self {
             bundles: txn.open_table(store::BUNDLES)?,
             one_time: txn.open_table(store::ONE_TIME)?,
@@ -676,6 +699,7 @@ impl<'t> Tables<'t> {
             groups: txn.open_table(store::GROUPS)?,
             device_revocations: txn.open_table(store::DEVICE_REVOCATIONS)?,
             device_revocations_by_account: txn.open_table(store::DEVICE_REVOCATIONS_BY_ACCOUNT)?,
+            addresses: txn.open_table(store::ADDRESSES)?,
         })
     }
 
@@ -763,6 +787,9 @@ impl<'t> Tables<'t> {
             Record::DeviceRevocationByAccount { account, device } => {
                 self.device_revocations_by_account
                     .insert((account.as_slice(), device.as_slice()), ())?;
+            }
+            Record::Address { addr, json } => {
+                self.addresses.insert(addr.as_slice(), json.as_slice())?;
             }
         }
         Ok(())
@@ -883,7 +910,8 @@ fn get_header<R: Read>(r: &mut R) -> anyhow::Result<Header> {
     let header: Header =
         serde_json::from_slice(&line).context("the backup's header is unreadable")?;
     // Format 1 (0.7.0 and 0.8.0) is format 2 without the records 0.9.0
-    // added, so it still loads; a later format is refused.
+    // added, and format 2 is format 3 without the mailbox addresses of
+    // 0.25.0, so both still load; a later format is refused.
     ensure!(
         header.format <= FORMAT,
         "the backup is in format {}; this silver-relay {} reads formats up to {FORMAT}",
@@ -1254,7 +1282,31 @@ mod tests {
         store
             .set_device_revocation(&carol.revoke_device(&laptop.user_id(), 55), false, 256)
             .unwrap();
+        // A mailbox address with mail waiting at it.
+        let address = address_in_backup();
+        store
+            .create_address(&address, &Identity::generate().user_id(), 60, 0)
+            .unwrap();
+        for text in ["five", "six"] {
+            let envelope = silver_protocol::envelope::seal_bytes_at(
+                &alice,
+                &bob.key_bundle(),
+                address,
+                text.as_bytes(),
+                true,
+            )
+            .unwrap();
+            store
+                .enqueue_at_address(&envelope, 70, Limits::default())
+                .unwrap();
+        }
         (store, bob, carol)
+    }
+
+    /// The address `populated` makes.
+    fn address_in_backup() -> silver_protocol::UserId {
+        static ADDRESS: std::sync::OnceLock<silver_protocol::UserId> = std::sync::OnceLock::new();
+        *ADDRESS.get_or_init(silver_protocol::address::new_address)
     }
 
     fn dump(store: &Store) -> (Vec<u8>, Summary) {
@@ -1269,7 +1321,8 @@ mod tests {
         let (bytes, summary) = dump(&store);
         assert_eq!(
             (summary.identities, summary.messages, summary.blobs),
-            (2, 4, 1)
+            (2, 6, 1),
+            "the messages at the address count with the rest"
         );
         assert_eq!(summary.bytes, bytes.len() as u64);
         assert!(bytes.starts_with(MAGIC));
@@ -1348,6 +1401,15 @@ mod tests {
         // An acknowledgement finds the restored index.
         let first = restored.queued(&bob.user_id()).unwrap().remove(0);
         assert!(restored.ack(&bob.user_id(), &first.id).unwrap());
+        // The address, its key and its mail.
+        let address = address_in_backup();
+        assert_eq!(
+            restored.address(&address).unwrap(),
+            store.address(&address).unwrap()
+        );
+        let waiting = restored.queued_at_address(&address, 0, 10).unwrap();
+        assert_eq!(waiting.len(), 2);
+        assert!(restored.ack_at_address(&address, &waiting[0].1.id).unwrap());
     }
 
     #[test]

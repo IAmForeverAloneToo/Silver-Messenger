@@ -426,7 +426,9 @@ pub fn spread_of(content: &Content) -> Spread {
         | Content::Succession(_)
         | Content::DeviceRevocation(_) => Spread::TheirDevices,
         Content::Cover { .. } => Spread::LastDevice,
-        Content::Sync(_) | Content::Provision(_) => Spread::Addressed,
+        // An address is one device's for one device: it goes where it is
+        // sealed and nowhere else.
+        Content::Sync(_) | Content::Provision(_) | Content::Address { .. } => Spread::Addressed,
     }
 }
 

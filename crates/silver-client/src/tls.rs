@@ -90,6 +90,15 @@ pub struct ConnectOptions {
     /// nothing is pinned, so nothing is deferred — a library client that
     /// keeps its own trust decides for itself.
     pub contact_keys: Option<crate::connection::SharedContactKeys>,
+    /// The mailbox addresses this device made and was given
+    /// (`docs/PROTOCOL.md` section 7.6). With a book, and a relay that
+    /// keeps addresses and takes anonymous submissions, the client gives
+    /// each device of each contact an address of its own, reads them on
+    /// the anonymous connection, seals to the addresses contacts gave it
+    /// and advertises `addresses`; without one it does none of that.
+    /// Nothing comes of it with `submit_authenticated`, which keeps the
+    /// client off the anonymous connection the addresses are read on.
+    pub addresses: Option<crate::addresses::SharedAddresses>,
 }
 
 impl std::fmt::Debug for ConnectOptions {
@@ -103,6 +112,7 @@ impl std::fmt::Debug for ConnectOptions {
             .field("sessions", &self.sessions.is_some())
             .field("devices", &self.devices.is_some())
             .field("contact_keys", &self.contact_keys.is_some())
+            .field("addresses", &self.addresses.is_some())
             .field("submit_authenticated", &self.submit_authenticated)
             .field("require_anonymous", &self.require_anonymous)
             .field("groups", &self.groups)

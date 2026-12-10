@@ -24,7 +24,7 @@ pub mod metrics;
 pub mod store;
 pub mod tls;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -318,6 +318,18 @@ pub struct Policy {
     /// entries a year rather than the ~5,700 an hour that publishing a
     /// fresh prekey on every reconnect allowed.
     pub log_entries_per_user_per_hour: u32,
+    /// Private mailbox addresses one client address may create per hour
+    /// (`docs/PROTOCOL.md` section 7.6). Zero turns addresses off: the
+    /// relay stops advertising them and refuses their frames.
+    pub address_creations_per_hour: u32,
+    /// Addresses the relay keeps at most; 0 for no cap.
+    pub max_addresses: u64,
+    /// Envelopes one address holds at most; 0 for no cap.
+    pub address_mailbox_messages: u64,
+    /// Bytes one address holds at most, in MiB; 0 for no cap.
+    pub address_mailbox_mib: u64,
+    /// Addresses one connection may read at once.
+    pub subscriptions_per_connection: u32,
 }
 
 impl Default for Policy {
@@ -343,11 +355,31 @@ impl Default for Policy {
             one_time_prekeys_per_user_per_hour: 30,
             max_groups: 100_000,
             log_entries_per_user_per_hour: 12,
+            address_creations_per_hour: 200,
+            max_addresses: 1_000_000,
+            address_mailbox_messages: 500,
+            address_mailbox_mib: 8,
+            subscriptions_per_connection: 2000,
         }
     }
 }
 
 impl Policy {
+    /// Whether the relay keeps mailbox addresses: they live on the
+    /// anonymous connection, so not without it.
+    pub fn addresses(&self) -> bool {
+        self.anonymous_sends_per_minute > 0 && self.address_creations_per_hour > 0
+    }
+
+    /// The quota of one address's mailbox, with the relay's total.
+    fn address_limits(&self, limits: Limits) -> Limits {
+        Limits {
+            max_messages: self.address_mailbox_messages,
+            max_bytes: self.address_mailbox_mib.saturating_mul(1024 * 1024),
+            max_total_bytes: limits.max_total_bytes,
+        }
+    }
+
     fn blob_limits(&self) -> BlobLimits {
         BlobLimits {
             // Each chunk carries a 16-byte authentication tag, and a short
@@ -607,6 +639,9 @@ impl Conn {
 struct AddressState {
     connections: u32,
     registrations: Bucket,
+    /// Mailbox addresses created (section 7.6), on their own budget: one
+    /// person makes one per contact device.
+    address_creations: Bucket,
     blob_bytes: Bucket,
     last_seen: Instant,
     /// Budgets handed back by connections that ended, for the next ones
@@ -619,6 +654,7 @@ impl AddressState {
         Self {
             connections: 0,
             registrations: Bucket::per_hour(f64::from(policy.registrations_per_hour)),
+            address_creations: Bucket::per_hour(f64::from(policy.address_creations_per_hour)),
             blob_bytes: Bucket::per_hour(
                 f64::from(policy.blob_mib_per_address_per_hour) * 1024.0 * 1024.0,
             ),
@@ -638,6 +674,7 @@ struct Counters {
     slow_closed: AtomicU64,
     group_commits: AtomicU64,
     group_rejections: AtomicU64,
+    refused_mailbox_addresses: AtomicU64,
 }
 
 /// A copy of the counters plus what is open right now.
@@ -658,12 +695,18 @@ pub struct CounterSnapshot {
     pub group_commits: u64,
     #[serde(default)]
     pub group_rejections: u64,
+    /// Mailbox addresses refused for the creation rate or the cap.
+    #[serde(default)]
+    pub refused_mailbox_addresses: u64,
 }
 
 /// What one sweep of the expiry loop deleted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Expired {
     pub messages: usize,
+    /// Mailbox addresses unused for the message lifetime, deleted with
+    /// what they held.
+    pub addresses: usize,
     pub blobs: usize,
     pub key_packages: usize,
     /// Group sequencer entries retired for sitting still, and headstones
@@ -695,6 +738,8 @@ pub struct RelayState {
     limits: Limits,
     policy: Policy,
     online: Mutex<HashMap<UserId, Session>>,
+    /// Who reads which mailbox address now (section 7.6).
+    readers: Mutex<Readers>,
     addresses: Mutex<HashMap<IpAddr, AddressState>>,
     /// How many one-time prekeys each user has had handed out lately.
     handouts: Mutex<HashMap<UserId, Bucket>>,
@@ -732,6 +777,42 @@ struct Session {
     /// Envelope ids delivered to this connection and not yet acknowledged,
     /// at most [`DELIVERY_WINDOW`] of them.
     in_flight: HashSet<String>,
+}
+
+/// `Subscribe` frames one connection may send at once before it is held
+/// to one a second.
+const SUBSCRIBE_BURST: f64 = 10.0;
+
+/// Most envelopes one anonymous connection holds delivered and not yet
+/// acknowledged, over all the addresses it reads; each address has
+/// [`DELIVERY_WINDOW`] of its own within it.
+const READER_WINDOW: usize = 64;
+
+/// The anonymous connections reading mailbox addresses, and which reads
+/// which. An address is read by one connection at a time: the latest to
+/// subscribe to it.
+#[derive(Default)]
+struct Readers {
+    by_address: HashMap<UserId, Subscription>,
+    connections: HashMap<u64, Reader>,
+}
+
+/// One address's place on the connection reading it, as a [`Session`]
+/// keeps an identity's.
+struct Subscription {
+    reader: u64,
+    next: u64,
+    in_flight: HashSet<String>,
+}
+
+/// One anonymous connection that reads addresses.
+struct Reader {
+    tx: mpsc::Sender<Outbound>,
+    addresses: HashSet<UserId>,
+    in_flight: usize,
+    /// Addresses with mail that did not fit in the window, served as
+    /// acknowledgements make room.
+    waiting: VecDeque<UserId>,
 }
 
 enum Outbound {
@@ -818,6 +899,7 @@ impl RelayState {
             limits,
             policy,
             online: Mutex::new(HashMap::new()),
+            readers: Mutex::new(Readers::default()),
             addresses: Mutex::new(HashMap::new()),
             handouts: Mutex::new(HashMap::new()),
             log_entries: Mutex::new(HashMap::new()),
@@ -1040,6 +1122,10 @@ impl RelayState {
             slow_closed: self.counters.slow_closed.load(Ordering::Relaxed),
             group_commits: self.counters.group_commits.load(Ordering::Relaxed),
             group_rejections: self.counters.group_rejections.load(Ordering::Relaxed),
+            refused_mailbox_addresses: self
+                .counters
+                .refused_mailbox_addresses
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -1291,6 +1377,9 @@ impl RelayState {
         }
         features.push(feature::GROUPS.to_owned());
         features.push(feature::DEVICES.to_owned());
+        if self.policy.addresses() {
+            features.push(feature::ADDRESSES.to_owned());
+        }
         features
     }
 
@@ -1889,6 +1978,10 @@ impl RelayState {
             error!("expiring key packages: {e:#}");
             0
         });
+        let addresses = self.store.expire_addresses(cutoff).unwrap_or_else(|e| {
+            error!("expiring mailbox addresses: {e:#}");
+            0
+        });
         let idle_cutoff = now.saturating_sub(GROUP_IDLE_TTL.as_millis() as u64);
         let grace_cutoff = now.saturating_sub(GROUP_HEADSTONE_TTL.as_millis() as u64);
         let groups = self
@@ -1900,6 +1993,7 @@ impl RelayState {
             });
         Expired {
             messages,
+            addresses,
             blobs,
             key_packages,
             groups,
@@ -2228,6 +2322,13 @@ impl RelayState {
         // A new identity: the invite token, the registration rate for the
         // address, and the room left all have a say.
         if self.bundle(me).is_none() {
+            // An id that is a mailbox address here already stays one: the
+            // address's mail is not the new identity's to read. Nobody
+            // learns an id before its owner publishes it, so only a key
+            // made to match an address someone gave out can meet this.
+            if self.store.address(me).ok().flatten().is_some() {
+                return Err((ErrorCode::Exists, "that id is taken on this relay"));
+            }
             if let Some(token) = self.invite_token() {
                 let given = invite.unwrap_or_default();
                 let matches: bool = token.as_bytes().ct_eq(given.as_bytes()).into();
@@ -2372,6 +2473,19 @@ impl RelayState {
         if envelope.ciphertext.len() > MAX_CIPHERTEXT_BYTES {
             return Err((ErrorCode::TooLarge, "ciphertext too large"));
         }
+        // A mailbox address first (section 7.6). An address never shares
+        // its value with an identity here (`create_address` and `publish`
+        // see to that), so the order only saves a lookup.
+        if self.policy.addresses() {
+            match self.store.address(&envelope.to) {
+                Ok(Some(_)) => return self.route_to_address(envelope),
+                Ok(None) => {}
+                Err(e) => {
+                    error!("reading an address: {e:#}");
+                    return Err((ErrorCode::Internal, "storage error"));
+                }
+            }
+        }
         // A revoked device is gone: the refusal tells a sender that its
         // copy of the recipient's device list is stale.
         if self.is_revoked_device(&envelope.to) {
@@ -2417,7 +2531,397 @@ impl RelayState {
                 ErrorCode::StorageFull,
                 "this relay is holding as much queued mail as it will",
             )),
+            Enqueue::NoAddress => unreachable!("an identity's mailbox is not an address"),
         }
+    }
+
+    /// Queue an envelope at the mailbox address it names and push it to
+    /// the connection reading the address, if one does.
+    fn route_to_address(&self, envelope: Envelope) -> Result<(), Rejection> {
+        let address = envelope.to;
+        let outcome = self
+            .store
+            .enqueue_at_address(&envelope, now_ms(), self.policy.address_limits(self.limits))
+            .map_err(|e| {
+                error!("storing envelope: {e:#}");
+                (ErrorCode::Internal, "storage error")
+            })?;
+        match outcome {
+            Enqueue::Stored => {
+                self.deliver_address(&address);
+                Ok(())
+            }
+            Enqueue::Duplicate => Ok(()),
+            Enqueue::MailboxFull => Err((ErrorCode::MailboxFull, "recipient mailbox is full")),
+            Enqueue::StorageFull => Err((
+                ErrorCode::StorageFull,
+                "this relay is holding as much queued mail as it will",
+            )),
+            Enqueue::NoAddress => Err((ErrorCode::NotFound, "no such recipient on this relay")),
+        }
+    }
+
+    fn readers(&self) -> std::sync::MutexGuard<'_, Readers> {
+        self.readers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Create a mailbox address for whoever asks; the reply.
+    fn create_address(&self, address: UserId, key: UserId, addr: IpAddr) -> ServerFrame {
+        let rejected = |code, message: &str| ServerFrame::AddrRejected {
+            addr: address,
+            code,
+            message: message.to_owned(),
+        };
+        if !self.policy.addresses() {
+            return rejected(
+                ErrorCode::Forbidden,
+                "this relay keeps no mailbox addresses",
+            );
+        }
+        // Repeating a create costs nothing, so a client whose answer was
+        // lost is not charged twice; anything else spends the address's
+        // hourly budget before it touches the store.
+        let repeat = self
+            .store
+            .address(&address)
+            .ok()
+            .flatten()
+            .is_some_and(|entry| entry.key == key);
+        if !repeat && !self.address_creation_allowed(addr) {
+            self.counters
+                .refused_mailbox_addresses
+                .fetch_add(1, Ordering::Relaxed);
+            return rejected(
+                ErrorCode::RateLimited,
+                "too many new addresses from this address; try again later",
+            );
+        }
+        match self
+            .store
+            .create_address(&address, &key, now_ms(), self.policy.max_addresses)
+        {
+            Ok(store::AddressCreated::Created) => ServerFrame::AddrOk { addr: address },
+            Ok(store::AddressCreated::Exists) => {
+                rejected(ErrorCode::Exists, "that address is taken")
+            }
+            Ok(store::AddressCreated::Full) => {
+                self.counters
+                    .refused_mailbox_addresses
+                    .fetch_add(1, Ordering::Relaxed);
+                rejected(
+                    ErrorCode::StorageFull,
+                    "this relay keeps as many addresses as it will",
+                )
+            }
+            Err(e) => {
+                error!("creating an address: {e:#}");
+                rejected(ErrorCode::Internal, "storage error")
+            }
+        }
+    }
+
+    /// Whether `addr` may create one more mailbox address this hour.
+    fn address_creation_allowed(&self, addr: IpAddr) -> bool {
+        let mut addresses = self.addresses();
+        let entry = addresses
+            .entry(limit_key(addr))
+            .or_insert_with(|| AddressState::new(&self.policy));
+        entry.last_seen = Instant::now();
+        entry.address_creations.try_take()
+    }
+
+    /// Check one address's proof of ownership for this connection.
+    fn check_proof(
+        &self,
+        address: &UserId,
+        host: &str,
+        nonce: &[u8; 32],
+        sig: &[u8; 64],
+        delete: bool,
+    ) -> Result<(), Rejection> {
+        let entry = match self.store.address(address) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Err((ErrorCode::NotFound, "no such address on this relay")),
+            Err(e) => {
+                error!("reading an address: {e:#}");
+                return Err((ErrorCode::Internal, "storage error"));
+            }
+        };
+        let checked = if delete {
+            silver_protocol::address::verify_delete(&entry.key, host, nonce, address, sig)
+        } else {
+            silver_protocol::address::verify_subscribe(&entry.key, host, nonce, address, sig)
+        };
+        checked.map_err(|_| {
+            (
+                ErrorCode::BadSignature,
+                "the address's key did not sign that",
+            )
+        })
+    }
+
+    /// Delete an address its owner proved it holds; the reply.
+    fn delete_address(
+        &self,
+        address: UserId,
+        host: &str,
+        nonce: &[u8; 32],
+        sig: &[u8; 64],
+    ) -> ServerFrame {
+        if let Err((code, message)) = self.check_proof(&address, host, nonce, sig, true) {
+            return ServerFrame::AddrRejected {
+                addr: address,
+                code,
+                message: message.into(),
+            };
+        }
+        if let Err(e) = self.store.delete_address(&address) {
+            error!("deleting an address: {e:#}");
+            return ServerFrame::AddrRejected {
+                addr: address,
+                code: ErrorCode::Internal,
+                message: "storage error".into(),
+            };
+        }
+        let mut readers = self.readers();
+        if let Some(sub) = readers.by_address.remove(&address)
+            && let Some(reader) = readers.connections.get_mut(&sub.reader)
+        {
+            reader.addresses.remove(&address);
+            reader.in_flight = reader.in_flight.saturating_sub(sub.in_flight.len());
+        }
+        ServerFrame::AddrOk { addr: address }
+    }
+
+    /// Subscribe connection `reader` to the addresses whose proofs hold:
+    /// the replies, and the addresses taken, whose mail the caller starts
+    /// with [`RelayState::deliver_address`] once the replies are written.
+    /// `reader` is registered with `tx` the first time.
+    fn subscribe(
+        &self,
+        reader: u64,
+        tx: &mpsc::Sender<Outbound>,
+        host: &str,
+        nonce: &[u8; 32],
+        proofs: Vec<silver_protocol::wire::AddressProof>,
+    ) -> (Vec<ServerFrame>, Vec<UserId>) {
+        let mut replies = Vec::new();
+        let mut taken = Vec::new();
+        for proof in proofs {
+            if let Err((code, message)) =
+                self.check_proof(&proof.addr, host, nonce, &proof.sig, false)
+            {
+                replies.push(ServerFrame::AddrRejected {
+                    addr: proof.addr,
+                    code,
+                    message: message.into(),
+                });
+                continue;
+            }
+            taken.push(proof.addr);
+        }
+        let cap = self.policy.subscriptions_per_connection as usize;
+        let mut accepted = Vec::new();
+        {
+            let mut readers = self.readers();
+            let Readers {
+                by_address,
+                connections,
+            } = &mut *readers;
+            connections.entry(reader).or_insert_with(|| Reader {
+                tx: tx.clone(),
+                addresses: HashSet::new(),
+                in_flight: 0,
+                waiting: VecDeque::new(),
+            });
+            for address in taken {
+                let held = connections
+                    .get(&reader)
+                    .map_or(0, |mine| mine.addresses.len());
+                if connections
+                    .get(&reader)
+                    .is_some_and(|mine| mine.addresses.contains(&address))
+                {
+                    accepted.push(address);
+                    continue;
+                }
+                if held >= cap {
+                    replies.push(ServerFrame::AddrRejected {
+                        addr: address,
+                        code: ErrorCode::RateLimited,
+                        message: "this connection reads as many addresses as it may".into(),
+                    });
+                    continue;
+                }
+                // The latest connection to prove it holds the key reads
+                // the address; the one before simply stops being sent it.
+                if let Some(old) = by_address.insert(
+                    address,
+                    Subscription {
+                        reader,
+                        next: 0,
+                        in_flight: HashSet::new(),
+                    },
+                ) && old.reader != reader
+                    && let Some(other) = connections.get_mut(&old.reader)
+                {
+                    other.addresses.remove(&address);
+                    other.in_flight = other.in_flight.saturating_sub(old.in_flight.len());
+                }
+                if let Some(mine) = connections.get_mut(&reader) {
+                    mine.addresses.insert(address);
+                }
+                accepted.push(address);
+            }
+        }
+        if let Err(e) = self.store.touch_addresses(&accepted, now_ms()) {
+            error!("noting addresses as used: {e:#}");
+        }
+        replies.push(ServerFrame::Subscribed {
+            count: accepted.len() as u32,
+        });
+        (replies, accepted)
+    }
+
+    /// Fill the connection reading `address` back up from its mailbox, in
+    /// mailbox order, within the address's window and the connection's.
+    fn deliver_address(&self, address: &UserId) {
+        let (reader, from, want) = {
+            let mut readers = self.readers();
+            let Readers {
+                by_address,
+                connections,
+            } = &mut *readers;
+            let Some(sub) = by_address.get(address) else {
+                return;
+            };
+            let Some(conn) = connections.get_mut(&sub.reader) else {
+                return;
+            };
+            let room = READER_WINDOW.saturating_sub(conn.in_flight);
+            let want = DELIVERY_WINDOW
+                .saturating_sub(sub.in_flight.len())
+                .min(room);
+            if want == 0 {
+                if room == 0 && !conn.waiting.contains(address) {
+                    conn.waiting.push_back(*address);
+                }
+                return;
+            }
+            (sub.reader, sub.next, want)
+        };
+        let page = match self.store.queued_at_address(address, from, want) {
+            Ok(page) => page,
+            Err(e) => {
+                error!("reading an address's mailbox: {e:#}");
+                return;
+            }
+        };
+        if page.is_empty() {
+            return;
+        }
+        let mut readers = self.readers();
+        let Readers {
+            by_address,
+            connections,
+        } = &mut *readers;
+        let Some(sub) = by_address.get_mut(address) else {
+            return;
+        };
+        if sub.reader != reader || sub.next != from {
+            return;
+        }
+        let Some(conn) = connections.get_mut(&reader) else {
+            return;
+        };
+        for (at, envelope) in page {
+            let id = envelope.id.clone();
+            if conn
+                .tx
+                .try_send(Outbound::Frame(Box::new(ServerFrame::Deliver { envelope })))
+                .is_err()
+            {
+                if !conn.waiting.contains(address) {
+                    conn.waiting.push_back(*address);
+                }
+                break;
+            }
+            sub.next = at + 1;
+            sub.in_flight.insert(id);
+            conn.in_flight += 1;
+        }
+    }
+
+    /// An envelope delivered at an address on connection `reader` was
+    /// received: it leaves the mailbox, and the room it made is filled.
+    fn ack_address(&self, reader: u64, id: &str) {
+        let address = {
+            let mut readers = self.readers();
+            let Readers {
+                by_address,
+                connections,
+            } = &mut *readers;
+            let Some(conn) = connections.get_mut(&reader) else {
+                return;
+            };
+            let found = conn.addresses.iter().copied().find(|a| {
+                by_address
+                    .get(a)
+                    .is_some_and(|sub| sub.reader == reader && sub.in_flight.contains(id))
+            });
+            let Some(address) = found else {
+                return;
+            };
+            if let Some(sub) = by_address.get_mut(&address) {
+                sub.in_flight.remove(id);
+            }
+            conn.in_flight = conn.in_flight.saturating_sub(1);
+            address
+        };
+        if let Err(e) = self.store.ack_at_address(&address, id) {
+            error!("acknowledging envelope: {e:#}");
+        }
+        self.deliver_address(&address);
+        // Whatever waited for room in the connection's window.
+        loop {
+            let next = {
+                let mut readers = self.readers();
+                let Some(conn) = readers.connections.get_mut(&reader) else {
+                    return;
+                };
+                if conn.in_flight >= READER_WINDOW {
+                    return;
+                }
+                conn.waiting.pop_front()
+            };
+            match next {
+                Some(waiting) => self.deliver_address(&waiting),
+                None => return,
+            }
+        }
+    }
+
+    /// Connection `reader` ended: nothing more goes to it, and what it
+    /// had not acknowledged is handed out again on the next subscription.
+    fn drop_reader(&self, reader: u64) {
+        let mut readers = self.readers();
+        let Some(conn) = readers.connections.remove(&reader) else {
+            return;
+        };
+        for address in conn.addresses {
+            if readers
+                .by_address
+                .get(&address)
+                .is_some_and(|sub| sub.reader == reader)
+            {
+                readers.by_address.remove(&address);
+            }
+        }
+    }
+
+    /// How many addresses are read right now; for the metrics.
+    pub fn subscribed_addresses(&self) -> usize {
+        self.readers().by_address.len()
     }
 
     /// Rate-limit and route a submitted envelope; the reply for the sender.
@@ -2490,8 +2994,9 @@ pub async fn expire_periodically(state: Arc<RelayState>, ttl: Duration, every: D
         let expired = state.expire(ttl);
         if expired != Expired::default() {
             info!(
-                "expired {} unacknowledged envelopes and {} files older than {ttl:?} and {} key packages past their lifetime; retired {} group entries idle for {GROUP_IDLE_TTL:?} and dropped {} retired for {GROUP_HEADSTONE_TTL:?}",
+                "expired {} unacknowledged envelopes, {} mailbox addresses unused and {} files older than {ttl:?} and {} key packages past their lifetime; retired {} group entries idle for {GROUP_IDLE_TTL:?} and dropped {} retired for {GROUP_HEADSTONE_TTL:?}",
                 expired.messages,
+                expired.addresses,
                 expired.blobs,
                 expired.key_packages,
                 expired.groups.retired,
@@ -2875,9 +3380,12 @@ async fn handle_socket(
             | ClientFrame::BlobPut { .. }
             | ClientFrame::BlobGet { .. }
             | ClientFrame::GroupCreate { .. }
-            | ClientFrame::GroupCommit { .. }),
+            | ClientFrame::GroupCommit { .. }
+            | ClientFrame::AddrCreate { .. }
+            | ClientFrame::Subscribe { .. }
+            | ClientFrame::AddrDelete { .. }),
         ))) if state.policy.anonymous_sends_per_minute > 0 => {
-            anonymous_session(sink, stream, &state, frame, addr).await;
+            anonymous_session(sink, stream, &state, frame, addr, nonce, our_host).await;
             return;
         }
         Ok(Some(Ok(_))) => {
@@ -2966,48 +3474,77 @@ async fn handle_socket(
     info!(%who, session_id, "client disconnected");
 }
 
-/// A connection that only submits envelopes and moves file chunks, and
-/// never says who it is. It gets its own, stricter rate limits and nothing
-/// else: no mailbox, no lookups, no bundle.
+/// A connection that only submits envelopes, moves file chunks, sequences
+/// groups and reads mailbox addresses, and never says who it is. It gets
+/// its own, stricter rate limits and nothing else: no identity's mailbox,
+/// no lookups, no bundle.
+///
+/// `nonce` is the challenge this connection was sent and `reached_as` the
+/// host it was reached as, which an address's proof of ownership must
+/// sign (section 7.6), as a login does.
 async fn anonymous_session(
     mut sink: Sink,
     mut stream: Stream,
     state: &Arc<RelayState>,
     first: ClientFrame,
     addr: IpAddr,
+    nonce: [u8; 32],
+    reached_as: Option<String>,
 ) {
     debug!("anonymous submission session opened");
+    let reader = state.next_session.fetch_add(1, Ordering::Relaxed);
+    // What the relay pushes to this connection: mail at the addresses it
+    // reads. The registry of readers holds the only other sender.
+    let (tx, mut rx) = mpsc::channel(OUTBOUND_QUEUE.max(READER_WINDOW + 16));
     let mut budget = state.lease_budget(addr);
     let Budget {
         anonymous_sends: bucket,
         blobs,
+        acks,
         ..
     } = &mut *budget;
+    // Subscribing verifies a signature per address; a burst of a few
+    // frames lets a client with many addresses name them all at once.
+    let mut subscribes = Bucket::new(SUBSCRIBE_BURST, 1.0);
     let mut next = Some(first);
     loop {
         let frame = match next.take() {
             Some(frame) => frame,
-            None => match tokio::time::timeout(state.policy.idle_timeout, next_frame(&mut stream))
-                .await
-            {
-                Ok(Some(Ok(frame))) => frame,
-                Ok(Some(Err(e))) => {
-                    if send(&mut sink, &ServerFrame::error(ErrorCode::Malformed, e))
-                        .await
-                        .is_err()
-                    {
-                        return;
+            None => {
+                tokio::select! {
+                    outbound = rx.recv() => {
+                        match outbound {
+                            Some(Outbound::Frame(frame)) => {
+                                if write(&mut sink, &frame, state).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Outbound::Close(_)) | None => break,
+                        }
+                        continue;
                     }
-                    continue;
+                    inbound = tokio::time::timeout(state.policy.idle_timeout, next_frame(&mut stream)) => match inbound {
+                        Ok(Some(Ok(frame))) => frame,
+                        Ok(Some(Err(e))) => {
+                            if send(&mut sink, &ServerFrame::error(ErrorCode::Malformed, e))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            debug!("closing an idle anonymous connection");
+                            state.counters.idle_closed.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    },
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    debug!("closing an idle anonymous connection");
-                    state.counters.idle_closed.fetch_add(1, Ordering::Relaxed);
-                    break;
-                }
-            },
+            }
         };
+        let mut start = Vec::new();
         let replies: Vec<ServerFrame> = match frame {
             ClientFrame::Send { envelope } => {
                 state.anonymous_submissions.fetch_add(1, Ordering::Relaxed);
@@ -3024,7 +3561,7 @@ async fn anonymous_session(
                     .await
                     .is_err()
                 {
-                    return;
+                    break;
                 }
                 continue;
             }
@@ -3037,18 +3574,104 @@ async fn anonymous_session(
                 token,
                 next,
             } => vec![state.group_commit(group, epoch, token, next, bucket)],
+            ClientFrame::AddrCreate { addr: address, key } => {
+                vec![state.create_address(address, key, addr)]
+            }
+            ClientFrame::Subscribe { host, addrs } => {
+                if !state.policy.addresses() {
+                    vec![ServerFrame::error(
+                        ErrorCode::Forbidden,
+                        "this relay keeps no mailbox addresses",
+                    )]
+                } else if addrs.len() > silver_protocol::wire::MAX_SUBSCRIBE_BATCH {
+                    vec![ServerFrame::error(
+                        ErrorCode::TooLarge,
+                        "too many addresses in one subscribe frame",
+                    )]
+                } else if !subscribes.try_take() {
+                    vec![ServerFrame::error(
+                        ErrorCode::RateLimited,
+                        "too many subscribe frames; slow down",
+                    )]
+                } else {
+                    let host = normalize_host(&host);
+                    if !state.host_is_ours(&host, reached_as.as_deref()) {
+                        vec![ServerFrame::error(
+                            ErrorCode::BadSignature,
+                            "the subscription names a host this relay does not answer to",
+                        )]
+                    } else {
+                        let (replies, taken) = state.subscribe(reader, &tx, &host, &nonce, addrs);
+                        start = taken;
+                        replies
+                    }
+                }
+            }
+            ClientFrame::AddrDelete {
+                host,
+                addr: address,
+                sig,
+            } => {
+                let host = normalize_host(&host);
+                if !state.policy.addresses() {
+                    vec![ServerFrame::error(
+                        ErrorCode::Forbidden,
+                        "this relay keeps no mailbox addresses",
+                    )]
+                } else if !bucket.try_take() {
+                    vec![ServerFrame::AddrRejected {
+                        addr: address,
+                        code: ErrorCode::RateLimited,
+                        message: "too many requests; slow down".into(),
+                    }]
+                } else if !state.host_is_ours(&host, reached_as.as_deref()) {
+                    vec![ServerFrame::AddrRejected {
+                        addr: address,
+                        code: ErrorCode::BadSignature,
+                        message: "the deletion names a host this relay does not answer to".into(),
+                    }]
+                } else {
+                    vec![state.delete_address(address, &host, &nonce, &sig)]
+                }
+            }
+            ClientFrame::Ack { id } => {
+                if !silver_protocol::envelope::is_valid_message_id(&id) {
+                    vec![ServerFrame::error(
+                        ErrorCode::Malformed,
+                        "envelope id must be 1 to 64 printable ASCII characters",
+                    )]
+                } else if !acks.try_take() {
+                    vec![ServerFrame::error(
+                        ErrorCode::RateLimited,
+                        "too many acknowledgements; slow down",
+                    )]
+                } else {
+                    state.ack_address(reader, &id);
+                    Vec::new()
+                }
+            }
             ClientFrame::Ping => vec![ServerFrame::Pong],
             _ => vec![ServerFrame::error(
                 ErrorCode::Unauthenticated,
-                "this connection only accepts send, file chunks, group sequencing and ping",
+                "this connection only accepts send, file chunks, group sequencing, mailbox addresses and ping",
             )],
         };
+        let mut broken = false;
         for reply in &replies {
             if write(&mut sink, reply, state).await.is_err() {
-                return;
+                broken = true;
+                break;
             }
         }
+        if broken {
+            break;
+        }
+        // The mail at the addresses just taken goes out behind the answer.
+        for address in &start {
+            state.deliver_address(address);
+        }
     }
+    state.drop_reader(reader);
     debug!("anonymous submission session closed");
 }
 
@@ -3176,6 +3799,14 @@ fn handle_frame(state: &RelayState, me: &UserId, frame: ClientFrame, conn: &mut 
         ClientFrame::Send { envelope } => {
             vec![state.submit(envelope, &mut conn.budget.sends, Some(me))]
         }
+        // An address is read and kept on the anonymous connection only: on
+        // this one the relay would learn whose it is.
+        ClientFrame::AddrCreate { .. }
+        | ClientFrame::Subscribe { .. }
+        | ClientFrame::AddrDelete { .. } => vec![ServerFrame::error(
+            ErrorCode::Forbidden,
+            "mailbox addresses are kept on the anonymous connection only",
+        )],
         ClientFrame::Ack { id } => {
             if !silver_protocol::envelope::is_valid_message_id(&id) {
                 return Answer::from(ServerFrame::error(

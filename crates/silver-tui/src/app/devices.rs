@@ -1077,6 +1077,7 @@ impl App {
                     self.persist_blocked();
                 }
                 self.client.forget_sessions(&user);
+                self.client.drop_addresses_for(&user);
                 self.refresh_group_list();
             }
             ContactAction::Unblock { user } => {

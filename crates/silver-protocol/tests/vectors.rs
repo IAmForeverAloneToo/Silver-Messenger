@@ -3197,3 +3197,380 @@ fn device() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------
+// address.json
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum AddressVectorIn {
+    /// The fetch key of the address at `index`, from a device's seed.
+    FetchKey {
+        #[serde(with = "b64_array")]
+        seed: [u8; 32],
+        index: u32,
+    },
+    /// A new address: the public key of an Ed25519 key pair whose 32-byte
+    /// secret seed is the generator's first draw.
+    NewAddress {
+        #[serde(with = "b64_array")]
+        rng_seed: [u8; 32],
+    },
+    /// The subscribe and delete proofs for `address` on a connection
+    /// whose challenge was `nonce`, by the fetch key at `index`, and the
+    /// frames that carry them.
+    Proofs {
+        #[serde(with = "b64_array")]
+        seed: [u8; 32],
+        index: u32,
+        address: UserId,
+        host: String,
+        #[serde(with = "b64_array")]
+        nonce: [u8; 32],
+    },
+    /// An envelope sealed to a recipient's key with `to` set to an
+    /// address they gave.
+    EnvelopeAtAddress {
+        sender: Seeds,
+        recipient: Seeds,
+        address: UserId,
+        body: Bytes,
+        signed: bool,
+        #[serde(with = "b64_array")]
+        rng_seed: [u8; 32],
+    },
+    /// The body that gives a contact device an address (section 4.8).
+    AddressBody {
+        addr: UserId,
+        ask: bool,
+        sent_at_ms: u64,
+        id: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum AddressVectorOut {
+    FetchKey {
+        info: Bytes,
+        /// The HKDF output: the fetch key's Ed25519 secret seed.
+        #[serde(with = "b64_array")]
+        key_seed: [u8; 32],
+        public: UserId,
+    },
+    NewAddress {
+        #[serde(with = "b64_array")]
+        drawn: [u8; 32],
+        address: UserId,
+    },
+    Proofs {
+        normalized_host: String,
+        /// host || nonce || address.
+        message: Bytes,
+        subscribe_domain: String,
+        /// The bytes signed: the domain, a zero byte, then the message.
+        subscribe_signed: Bytes,
+        #[serde(with = "b64_array")]
+        subscribe_signature: [u8; 64],
+        delete_domain: String,
+        delete_signed: Bytes,
+        #[serde(with = "b64_array")]
+        delete_signature: [u8; 64],
+        create_frame: String,
+        subscribe_frame: String,
+        delete_frame: String,
+    },
+    EnvelopeAtAddress {
+        aad: Bytes,
+        signed_bytes: Bytes,
+        #[serde(with = "b64_array")]
+        signature: [u8; 64],
+        envelope: Envelope,
+    },
+    AddressBody {
+        encoded: String,
+    },
+}
+
+fn domain_tagged(domain: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut out = domain.to_vec();
+    out.push(0);
+    out.extend_from_slice(message);
+    out
+}
+
+fn replay_address(input: &AddressVectorIn) -> AddressVectorOut {
+    use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+    use silver_protocol::address::{
+        AddressSeed, DELETE_DOMAIN, FETCH_KEY_INFO, SUBSCRIBE_DOMAIN, fetch_key_info,
+        new_address_with, proof_message, verify_delete, verify_subscribe,
+    };
+    use silver_protocol::envelope::{open_bytes_at, seal_bytes_at_with_rng};
+    use silver_protocol::wire::{AddressProof, ClientFrame};
+
+    let key_seed = |seed: &[u8; 32], index: u32| {
+        let mut info = FETCH_KEY_INFO.to_vec();
+        info.extend_from_slice(&be32(index));
+        assert_eq!(info, fetch_key_info(index));
+        let mut out = [0u8; 32];
+        Hkdf::<Sha256>::new(None, seed)
+            .expand(&info, &mut out)
+            .unwrap();
+        (info, out)
+    };
+    match input {
+        AddressVectorIn::FetchKey { seed, index } => {
+            let (info, by_hand) = key_seed(seed, *index);
+            let public = AddressSeed::from_bytes(*seed).fetch_key(*index).public();
+            assert_eq!(
+                public.as_bytes(),
+                &SigningKey::from_bytes(&by_hand).verifying_key().to_bytes()
+            );
+            AddressVectorOut::FetchKey {
+                info: Bytes(info),
+                key_seed: by_hand,
+                public,
+            }
+        }
+        AddressVectorIn::NewAddress { rng_seed } => {
+            let address = new_address_with(&mut VectorRng::new(*rng_seed));
+            let drawn: [u8; 32] = VectorRng::new(*rng_seed).draw();
+            assert_eq!(
+                address.as_bytes(),
+                &SigningKey::from_bytes(&drawn).verifying_key().to_bytes()
+            );
+            AddressVectorOut::NewAddress { drawn, address }
+        }
+        AddressVectorIn::Proofs {
+            seed,
+            index,
+            address,
+            host,
+            nonce,
+        } => {
+            let key = AddressSeed::from_bytes(*seed).fetch_key(*index);
+            let public = key.public();
+            let normalized_host = normalize_host(host);
+            let mut message = normalized_host.as_bytes().to_vec();
+            message.extend_from_slice(nonce);
+            message.extend_from_slice(address.as_bytes());
+            assert_eq!(message, proof_message(host, nonce, address));
+            let subscribe_signed = domain_tagged(SUBSCRIBE_DOMAIN, &message);
+            let delete_signed = domain_tagged(DELETE_DOMAIN, &message);
+            let subscribe_signature = key.subscribe(host, nonce, address);
+            let delete_signature = key.delete(host, nonce, address);
+            let verifying = VerifyingKey::from_bytes(public.as_bytes()).unwrap();
+            verifying
+                .verify(
+                    &subscribe_signed,
+                    &Signature::from_bytes(&subscribe_signature),
+                )
+                .unwrap();
+            verifying
+                .verify(&delete_signed, &Signature::from_bytes(&delete_signature))
+                .unwrap();
+            verify_subscribe(&public, host, nonce, address, &subscribe_signature).unwrap();
+            verify_delete(&public, host, nonce, address, &delete_signature).unwrap();
+            // Neither stands in for the other.
+            assert!(verify_delete(&public, host, nonce, address, &subscribe_signature).is_err());
+            assert!(verify_subscribe(&public, host, nonce, address, &delete_signature).is_err());
+            AddressVectorOut::Proofs {
+                normalized_host: normalized_host.clone(),
+                message: Bytes(message),
+                subscribe_domain: utf8(SUBSCRIBE_DOMAIN),
+                subscribe_signed: Bytes(subscribe_signed),
+                subscribe_signature,
+                delete_domain: utf8(DELETE_DOMAIN),
+                delete_signed: Bytes(delete_signed),
+                delete_signature,
+                create_frame: ClientFrame::AddrCreate {
+                    addr: *address,
+                    key: public,
+                }
+                .encode(),
+                subscribe_frame: ClientFrame::Subscribe {
+                    host: normalized_host.clone(),
+                    addrs: vec![AddressProof {
+                        addr: *address,
+                        sig: subscribe_signature,
+                    }],
+                }
+                .encode(),
+                delete_frame: ClientFrame::AddrDelete {
+                    host: normalized_host,
+                    addr: *address,
+                    sig: delete_signature,
+                }
+                .encode(),
+            }
+        }
+        AddressVectorIn::EnvelopeAtAddress {
+            sender,
+            recipient,
+            address,
+            body,
+            signed,
+            rng_seed,
+        } => {
+            let sender = sender.identity();
+            let recipient = recipient.identity();
+            let envelope = seal_bytes_at_with_rng(
+                &sender,
+                &recipient.key_bundle(),
+                *address,
+                &body.0,
+                *signed,
+                &mut VectorRng::new(*rng_seed),
+            )
+            .unwrap();
+            assert_eq!(envelope.to, *address);
+            let mut rng = VectorRng::new(*rng_seed);
+            let ephemeral_secret: [u8; 32] = rng.draw();
+            let nonce: [u8; 24] = rng.draw();
+            let ephemeral_public = dh_public(&ephemeral_secret);
+            let shared = dh(&ephemeral_secret, &recipient.dh_public().0);
+            let mut kdf_info = ENVELOPE_KDF_INFO.to_vec();
+            kdf_info.extend_from_slice(&ephemeral_public);
+            kdf_info.extend_from_slice(&recipient.dh_public().0);
+            let mut key = [0u8; 32];
+            Hkdf::<Sha256>::new(None, &shared)
+                .expand(&kdf_info, &mut key)
+                .unwrap();
+            // The address stands where the recipient's id stood, in the
+            // associated data and in what is signed.
+            let mut aad = address.as_bytes().to_vec();
+            aad.extend_from_slice(&ephemeral_public);
+            let mut signed_bytes = address.as_bytes().to_vec();
+            signed_bytes.extend_from_slice(&ephemeral_public);
+            signed_bytes.extend_from_slice(&nonce);
+            signed_bytes.extend_from_slice(&body.0);
+            let signature = if *signed {
+                sender.sign(ENVELOPE_DOMAIN, &signed_bytes)
+            } else {
+                [0u8; 64]
+            };
+            let mut plaintext = sender.user_id().as_bytes().to_vec();
+            plaintext.extend_from_slice(&signature);
+            plaintext.extend_from_slice(&body.0);
+            assert_eq!(
+                xchacha_encrypt(&key, &nonce, &plaintext, &aad),
+                envelope.ciphertext
+            );
+            // Opened by the recipient only as an address it owns.
+            assert!(open_bytes(&recipient, &envelope).is_err());
+            let opened = open_bytes_at(&recipient, &envelope, |a| a == address).unwrap();
+            assert_eq!(opened.from, sender.user_id());
+            assert_eq!(*opened.body, body.0);
+            AddressVectorOut::EnvelopeAtAddress {
+                aad: Bytes(aad),
+                signed_bytes: Bytes(signed_bytes),
+                signature,
+                envelope,
+            }
+        }
+        AddressVectorIn::AddressBody {
+            addr,
+            ask,
+            sent_at_ms,
+            id,
+        } => {
+            let content = Content::Address {
+                addr: *addr,
+                ask: *ask,
+            };
+            let encoded = Body::plain(content.clone(), *sent_at_ms, Sequence::default())
+                .with_id(id.clone())
+                .encode()
+                .unwrap();
+            match Body::decode(&encoded).unwrap() {
+                Body::Plain { content: back, .. } => assert_eq!(back, content),
+                _ => panic!("an address body decoded as another kind"),
+            }
+            AddressVectorOut::AddressBody {
+                encoded: String::from_utf8(encoded).unwrap(),
+            }
+        }
+    }
+}
+
+#[test]
+fn address() {
+    let seed = label32("address seed");
+    let address =
+        silver_protocol::address::new_address_with(&mut VectorRng::new(label32("address rng")));
+    run(
+        "address.json",
+        "Private mailbox addresses (sections 4.8 and 7.6): a fetch key from a \
+         device's address seed, a new address from a fixed generator seed, \
+         the subscribe and delete proofs and the frames that carry them, an \
+         envelope sealed to an address, and the body that hands an address \
+         to a contact's device.",
+        vec![
+            ("fetch_key_0", AddressVectorIn::FetchKey { seed, index: 0 }),
+            ("fetch_key_7", AddressVectorIn::FetchKey { seed, index: 7 }),
+            (
+                "new_address",
+                AddressVectorIn::NewAddress {
+                    rng_seed: label32("address rng"),
+                },
+            ),
+            (
+                "proofs",
+                AddressVectorIn::Proofs {
+                    seed,
+                    index: 7,
+                    address,
+                    host: "Relay.Example:443".into(),
+                    nonce: label32("challenge nonce"),
+                },
+            ),
+            (
+                "envelope_at_address_signed",
+                AddressVectorIn::EnvelopeAtAddress {
+                    sender: alice(),
+                    recipient: bob(),
+                    address,
+                    body: Bytes(
+                        Body::plain(text("hello, bob"), 1_700_000_000_000, Sequence::default())
+                            .with_id(MESSAGE_ID.into())
+                            .encode()
+                            .unwrap(),
+                    ),
+                    signed: true,
+                    rng_seed: label32("envelope rng"),
+                },
+            ),
+            (
+                "envelope_at_address_deniable",
+                AddressVectorIn::EnvelopeAtAddress {
+                    sender: alice(),
+                    recipient: bob(),
+                    address,
+                    body: Bytes(opaque_v4_body()),
+                    signed: false,
+                    rng_seed: label32("envelope rng"),
+                },
+            ),
+            (
+                "address_body_asking",
+                AddressVectorIn::AddressBody {
+                    addr: address,
+                    ask: true,
+                    sent_at_ms: 1_700_000_000_000,
+                    id: MESSAGE_ID.into(),
+                },
+            ),
+            (
+                "address_body",
+                AddressVectorIn::AddressBody {
+                    addr: address,
+                    ask: false,
+                    sent_at_ms: 1_700_000_000_000,
+                    id: MESSAGE_ID.into(),
+                },
+            ),
+        ],
+        replay_address,
+    );
+}

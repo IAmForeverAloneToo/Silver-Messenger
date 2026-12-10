@@ -200,6 +200,11 @@ pub fn render(state: &RelayState, tls: Option<&CertStore>) -> String {
         &[("reason", "upload")],
         c.refused_uploads,
     );
+    t.sample(
+        "silver_relay_refused_total",
+        &[("reason", "mailbox_address")],
+        c.refused_mailbox_addresses,
+    );
     t.counter(
         "silver_relay_idle_closed_total",
         "Connections closed for staying silent past the idle timeout.",
@@ -300,6 +305,21 @@ pub fn render(state: &RelayState, tls: Option<&CertStore>) -> String {
         "silver_relay_device_revocations_total",
         "Device revocations held, which nothing removes.",
         s.device_revocations,
+    );
+    t.gauge(
+        "silver_relay_mailbox_addresses",
+        "Private mailbox addresses kept.",
+        s.addresses,
+    );
+    t.gauge(
+        "silver_relay_mailbox_addresses_limit",
+        "Private mailbox addresses kept at most (0 for no limit).",
+        policy.max_addresses,
+    );
+    t.gauge(
+        "silver_relay_mailbox_addresses_read",
+        "Mailbox addresses a connection is reading right now.",
+        state.subscribed_addresses() as u64,
     );
     if let Some(store) = tls {
         let expiry = store
@@ -546,6 +566,8 @@ mod tests {
             "silver_relay_blob_bytes_limit",
             "silver_relay_devices",
             "silver_relay_device_revocations_total",
+            "silver_relay_mailbox_addresses",
+            "silver_relay_mailbox_addresses_read",
         ] {
             assert!(text.contains(&format!("# TYPE {name} ")), "{name} typed");
         }

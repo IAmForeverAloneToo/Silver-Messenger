@@ -11,11 +11,12 @@ use silver_protocol::device::{Provision, Sync};
 use silver_protocol::envelope::capability;
 use silver_protocol::group::{GroupBody, GroupId};
 use silver_protocol::wire::{
-    ClientFrame, ErrorCode, KeyPackageDeposit, ServerFrame, auth_signature, auth_signature_bound,
-    feature, url_host,
+    AddressProof, ClientFrame, ErrorCode, KeyPackageDeposit, MAX_SUBSCRIBE_BATCH, ServerFrame,
+    auth_signature, auth_signature_bound, feature, url_host,
 };
 
 use crate::CAPABILITIES;
+use crate::addresses::{Mine, SharedAddresses, State as AddressState};
 use crate::devices::{SharedDevices, Spread, spread_of};
 use crate::files::{self, FileInfo};
 use crate::linking::{DeviceLink, Provisioning};
@@ -30,8 +31,8 @@ use crate::transparency::SharedLog;
 use crate::vault::FileCipher;
 use silver_protocol::{
     Body, Content, DeviceCertificate, DeviceRevocation, Envelope, Identity, KeyBundle, Message,
-    ProtocolError, Revocation, Sequence, Succession, UserId, now_ms, open_bytes, seal_bytes,
-    seal_bytes_unsigned,
+    ProtocolError, Revocation, Sequence, Succession, UserId, now_ms, open_bytes_at, seal_bytes,
+    seal_bytes_at, seal_bytes_unsigned,
 };
 use tokio::sync::mpsc::WeakSender;
 use tokio::sync::{mpsc, oneshot};
@@ -54,6 +55,17 @@ const MAX_REPUBLISH: u32 = 2;
 /// What encrypting a downloaded file adds to its size (the magic, the
 /// nonce and the tag), for the quota check before the name is claimed.
 const FILE_CIPHER_OVERHEAD: u64 = 64;
+/// How often addresses made since the anonymous connection came up are
+/// subscribed to, together: the relay takes a burst of ten `subscribe`
+/// frames and one a second after that.
+const SUBSCRIBE_EVERY: Duration = Duration::from_millis(1100);
+/// Most addresses read on one anonymous connection: the relay's default
+/// cap on subscriptions per connection.
+const MAX_SUBSCRIPTIONS: usize = 2000;
+/// Twins sealed to device ids for envelopes sealed to addresses, waiting
+/// to be queued with them, at most (`Client::queue` takes each at once;
+/// only an envelope sealed and then never queued leaves one behind).
+const MAX_FALLBACKS: usize = 4096;
 
 /// Things the connection task reports to the front end.
 #[derive(Debug)]
@@ -278,8 +290,16 @@ enum Command {
         /// (section 14): the message is reported sent once every one of
         /// them is.
         copy: Option<Copy>,
+        /// For an envelope sealed to a contact's mailbox address: the same
+        /// message sealed to their device id, sent instead should the
+        /// relay say the address is gone.
+        fallback: Option<Box<Envelope>>,
         reply: oneshot::Sender<Result<(), ClientError>>,
     },
+    /// The address book has addresses to make or delete: ask the relay
+    /// now if the anonymous connection is up (it is asked on every
+    /// connection anyway).
+    Addresses,
     Lookup {
         user_id: UserId,
         reply: oneshot::Sender<Result<Lookup, ClientError>>,
@@ -562,8 +582,18 @@ pub struct Client {
     /// already trusts from one it does not
     /// (`docs/design/dh-rotation.md` section 4.2).
     contact_keys: Option<SharedContactKeys>,
+    /// The mailbox addresses this device made and was given, when it
+    /// keeps them (`docs/PROTOCOL.md` section 7.6).
+    addresses: Option<SharedAddresses>,
+    /// Whether this client reads addresses at all: it keeps a book and
+    /// is not kept off the anonymous connection.
+    reads_addresses: bool,
+    /// Twins of envelopes sealed to addresses, by envelope id, until
+    /// they are queued together.
+    fallbacks: Fallbacks,
 }
 
+type Fallbacks = Arc<Mutex<HashMap<String, Envelope>>>;
 type DeviceBundles = Arc<Mutex<HashMap<UserId, KeyBundle>>>;
 type DeviceChecks = Arc<Mutex<HashMap<UserId, Instant>>>;
 type LastDevice = Arc<Mutex<HashMap<UserId, UserId>>>;
@@ -593,16 +623,29 @@ struct Known {
     /// there, where they outlast a restart.
     revoked: Arc<Mutex<HashSet<(UserId, UserId)>>>,
     sessions: Option<SharedSessions>,
+    /// The mailbox addresses, whose for a device that is revoked or gone
+    /// go with it.
+    addresses: Option<SharedAddresses>,
 }
 
 impl Known {
-    fn new(sessions: Option<SharedSessions>) -> Self {
+    fn new(sessions: Option<SharedSessions>, addresses: Option<SharedAddresses>) -> Self {
         Self {
             bundles: Arc::new(Mutex::new(HashMap::new())),
             checks: Arc::new(Mutex::new(HashMap::new())),
             accounts: Arc::new(Mutex::new(HashMap::new())),
             revoked: Arc::new(Mutex::new(HashSet::new())),
             sessions,
+            addresses,
+        }
+    }
+
+    /// `device` is revoked or gone: the address made for it is deleted on
+    /// the relay (on the next anonymous connection, which asks for every
+    /// deletion pending), and the one it gave is forgotten.
+    fn drop_addresses(&self, device: &UserId) {
+        if let Some(book) = &self.addresses {
+            lock(book).drop_device(device);
         }
     }
 
@@ -625,6 +668,7 @@ impl Known {
             warn!("could not record a revoked device: {e:#}");
         }
         lock(&self.bundles).remove(&device);
+        self.drop_addresses(&device);
     }
 
     /// The account `device` is known as one of, if any.
@@ -766,9 +810,12 @@ impl Client {
             cover: Arc::new(AtomicBool::new(false)),
             groups: groups.clone(),
             devices: options.devices.clone(),
-            known: Known::new(options.sessions.clone()),
+            known: Known::new(options.sessions.clone(), options.addresses.clone()),
             last_device: Arc::new(Mutex::new(HashMap::new())),
             contact_keys: options.contact_keys.clone(),
+            addresses: options.addresses.clone(),
+            reads_addresses: options.addresses.is_some() && !options.submit_authenticated,
+            fallbacks: Arc::new(Mutex::new(HashMap::new())),
         };
         // The task's handle must not keep the task alive: a front end that
         // drops every handle ends it.
@@ -795,6 +842,7 @@ impl Client {
                 known: client.known.clone(),
                 last_device: client.last_device.clone(),
                 contact_keys: options.contact_keys,
+                addresses: options.addresses.filter(|_| !options.submit_authenticated),
                 handle,
             },
             outbox,
@@ -825,11 +873,13 @@ impl Client {
 
     /// Queue an envelope, as one of a message's several when `copy` says so.
     async fn queue(&self, envelope: Envelope, copy: Option<Copy>) -> Result<(), ClientError> {
+        let fallback = lock(&self.fallbacks).remove(&envelope.id).map(Box::new);
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::Send {
                 envelope,
                 copy,
+                fallback,
                 reply: tx,
             })
             .await
@@ -1014,7 +1064,144 @@ impl Client {
         if self.devices.is_some() {
             caps.push(capability::DEVICES);
         }
+        if self.addresses_usable() {
+            caps.push(capability::ADDRESSES);
+        }
         caps
+    }
+
+    /// Whether mailbox addresses are in use: this client keeps a book and
+    /// reads them on the anonymous connection, and the relay keeps them
+    /// and takes anonymous connections.
+    fn addresses_usable(&self) -> bool {
+        self.addresses.is_some()
+            && self.reads_addresses
+            && self.relay_supports(feature::ADDRESSES)
+            && self.relay_supports(feature::ANONYMOUS_SEND)
+    }
+
+    /// The address `device` gave this one, to seal to in place of its
+    /// id, while addresses are in use.
+    fn address_of(&self, device: &UserId) -> Option<UserId> {
+        if !self.addresses_usable() {
+            return None;
+        }
+        lock(self.addresses.as_ref()?).theirs(device)
+    }
+
+    /// Stop using mailbox addresses with `account`, as a block does: the
+    /// addresses this device made for its devices are deleted on the
+    /// relay, so what they send there is refused, and those its devices
+    /// gave are forgotten. Persisted at once; the relay is asked now if
+    /// the anonymous connection is up, and on every connection until it
+    /// has confirmed.
+    pub fn drop_addresses_for(&self, account: &UserId) {
+        let Some(book) = &self.addresses else {
+            return;
+        };
+        if !lock(book).drop_account(account).is_empty() {
+            let _ = self.cmd_tx.try_send(Command::Addresses);
+        }
+    }
+
+    /// Give `device`, a device of the contact `account` that understands
+    /// addresses, an address of its own: make one if there is none yet
+    /// (it is announced once the relay has it), or announce the one there
+    /// is when `again` (they asked) or when no address of theirs is held
+    /// and they were not asked for one today.
+    async fn offer_address(&self, account: UserId, device: UserId, again: bool) {
+        let Some(book) = &self.addresses else {
+            return;
+        };
+        if !self.addresses_usable() {
+            return;
+        }
+        let now = now_ms();
+        let (made, announce) = {
+            let mut book = lock(book);
+            match book.mine_for(&device).map(|m| (m.addr, m.state)) {
+                None => (book.begin(device, account, now).is_some(), None),
+                Some((_, AddressState::Creating)) => (false, None),
+                Some((addr, _)) => {
+                    let ask = book.should_ask(&device, now);
+                    if ask {
+                        book.note_asked(device, now);
+                    }
+                    (false, (again || ask).then_some((addr, ask)))
+                }
+            }
+        };
+        if made {
+            let _ = self.cmd_tx.send(Command::Addresses).await;
+        }
+        if let Some((addr, ask)) = announce {
+            self.announce_address(account, device, addr, ask).await;
+        }
+    }
+
+    /// An address this device made is on the relay now: tell the device
+    /// it is for, asking for theirs if none is held.
+    async fn address_made(&self, mine: Mine) {
+        let Some(book) = &self.addresses else {
+            return;
+        };
+        let ask = {
+            let mut book = lock(book);
+            let now = now_ms();
+            let ask = book.should_ask(&mine.device, now);
+            if ask {
+                book.note_asked(mine.device, now);
+            }
+            ask
+        };
+        self.announce_address(mine.account, mine.device, mine.addr, ask)
+            .await;
+    }
+
+    /// Send `device` of `account` the address `addr` (section 4.8),
+    /// sealed to the key this client trusts for it: the account's pinned
+    /// key for its primary, and for a linked device a bundle its account
+    /// certifies. A relay that served another key would otherwise learn
+    /// whose the address is, which is the one thing it is not to know.
+    async fn announce_address(&self, account: UserId, device: UserId, addr: UserId, ask: bool) {
+        let bundle = if device == account {
+            match self.lookup(account).await {
+                Ok(Some(bundle)) => {
+                    let pinned = self
+                        .contact_keys
+                        .as_ref()
+                        .and_then(|keys| lock(keys).get(&account).copied());
+                    if pinned != Some(bundle.dh_public) {
+                        debug!(
+                            "the key served for {}… is not the one pinned; no address sent",
+                            account.short()
+                        );
+                        return;
+                    }
+                    bundle
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    debug!("looking a contact up to send an address: {e}");
+                    return;
+                }
+            }
+        } else {
+            match self
+                .device_bundle_for(&device, &account, &Lookup::default())
+                .await
+            {
+                Some(bundle) => bundle,
+                None => return,
+            }
+        };
+        let content = Content::Address { addr, ask };
+        if let Err(e) = self
+            .send_content_sequenced(&bundle, content, Sequence::default())
+            .await
+        {
+            debug!("sending a mailbox address: {e}");
+        }
     }
 
     /// Whether the relay advertised a feature (see
@@ -1356,17 +1543,33 @@ impl Client {
             // construction, and says so wherever it is set up.
             None => plain,
         };
-        let mut envelope = if deniable {
-            seal_bytes_unsigned(&self.identity, to, &body)?
-        } else {
-            seal_bytes(&self.identity, to, &body)?
+        let seal = |at: Option<UserId>| match at {
+            Some(at) => seal_bytes_at(&self.identity, to, at, &body, !deniable),
+            None if deniable => seal_bytes_unsigned(&self.identity, to, &body),
+            None => seal_bytes(&self.identity, to, &body),
         };
+        // To the address the device gave, when it gave one: the relay
+        // stores it under a value that names nobody (section 7.6).
+        let address = self.address_of(&to.user_id);
+        let mut envelope = seal(address)?;
         if !copy_of_another {
             // The envelope wears the id the body carries. Safe to set
             // after sealing because the envelope id is outside the AEAD
             // and the signature -- which is the whole of SM-P-14, and why
             // the body's copy is the one that counts.
             envelope.id = carried_id;
+        }
+        if address.is_some() {
+            // Its twin, to the device's id, goes instead should the relay
+            // say the address is gone. The same body: only one of the two
+            // is ever stored.
+            let mut fallback = seal(None)?;
+            fallback.id = envelope.id.clone();
+            let mut fallbacks = lock(&self.fallbacks);
+            if fallbacks.len() >= MAX_FALLBACKS {
+                fallbacks.clear();
+            }
+            fallbacks.insert(envelope.id.clone(), fallback);
         }
         Ok((envelope, forward_secret))
     }
@@ -2153,6 +2356,8 @@ struct Setup {
     known: Known,
     last_device: LastDevice,
     contact_keys: Option<SharedContactKeys>,
+    /// The address book, when this client reads addresses.
+    addresses: Option<SharedAddresses>,
     handle: WeakClient,
 }
 
@@ -2216,14 +2421,16 @@ async fn run(
                 _ = &mut sleep => break,
                 cmd = cmd_rx.recv() => match cmd {
                     Some(Command::Shutdown) | None => return,
-                    Some(Command::Send { envelope, copy, reply }) => {
+                    Some(Command::Send { envelope, copy, fallback, reply }) => {
                         if let Some(copy) = copy {
                             queues.fanouts.register(envelope.id.clone(), copy);
                         }
-                        queues.outbox.push(envelope);
+                        queues.outbox.push_with_fallback(envelope, fallback.map(|f| *f));
                         sync_pending(&queues.pending, &queues.outbox);
                         let _ = reply.send(Ok(()));
                     }
+                    // Asked on the next connection.
+                    Some(Command::Addresses) => {}
                     Some(Command::Lookup { reply, .. }) => {
                         let _ = reply.send(Err(ClientError::NotConnected));
                     }
@@ -2420,6 +2627,13 @@ async fn session(
         .await
         .map_err(|_| anyhow::anyhow!("handshake timed out"))??;
     let keeps_log = features.iter().any(|f| f == feature::TRANSPARENCY);
+    // Where mailbox addresses are read, when they are: the relay keeps
+    // them, and its host is known for the proofs to name.
+    let address_host = url_host(relay_url);
+    let book = setup
+        .addresses
+        .as_ref()
+        .filter(|_| features.iter().any(|f| f == feature::ADDRESSES) && address_host.is_some());
     let anonymous_offered = features.iter().any(|f| f == feature::ANONYMOUS_SEND);
     if setup.require_anonymous && !anonymous_offered {
         // The user asked for the sender to be hidden from the relay and
@@ -2487,6 +2701,12 @@ async fn session(
     // Sequencer frames that wait for the anonymous connection, which they
     // must go out on when --require-anonymous was given.
     let mut held_sequencer: Vec<ClientFrame> = Vec::new();
+    // The anonymous connection's challenge, which address proofs sign,
+    // while it is up; and the addresses made since, to subscribe to.
+    let mut anon_nonce: Option<[u8; 32]> = None;
+    let mut to_subscribe: Vec<UserId> = Vec::new();
+    let mut subscribe_tick = tokio::time::interval(SUBSCRIBE_EVERY);
+    subscribe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // --- transparency: tail the relay's log and check what it shows ------
     let linked = setup.devices.as_ref().is_some_and(|d| lock(d).is_linked());
@@ -2523,17 +2743,24 @@ async fn session(
                     let _ = sink.close().await;
                     return Ok(Exit::Shutdown);
                 }
-                Some(Command::Send { envelope, copy, reply }) => {
+                Some(Command::Send { envelope, copy, fallback, reply }) => {
                     // Queue first: if the write fails the envelope is resent
                     // on the next connection.
                     if let Some(copy) = copy {
                         fanouts.register(envelope.id.clone(), copy);
                     }
-                    outbox.push(envelope.clone());
+                    outbox.push_with_fallback(envelope.clone(), fallback.map(|f| *f));
                     sync_pending(pending, outbox);
                     let _ = reply.send(Ok(()));
                     if published && !submit(&mut sink, &mut submission, envelope).await {
                         return Ok(Exit::Disconnected("send failed".into()));
+                    }
+                }
+                Some(Command::Addresses) => {
+                    if let (Some(book), Some(host), Some(nonce)) = (book, &address_host, &anon_nonce)
+                        && !submit_frames(&submission, address_requests(book, host, nonce)).await
+                    {
+                        debug!("the anonymous connection is gone; addresses wait for the next");
                     }
                 }
                 Some(Command::RevokeDevice { revocation, reply }) => {
@@ -2649,10 +2876,37 @@ async fn session(
                     return Ok(Exit::Disconnected("keepalive failed".into()));
                 }
             }
+            _ = subscribe_tick.tick(), if !to_subscribe.is_empty() => {
+                if let (Some(book), Some(host), Some(nonce)) = (book, &address_host, &anon_nonce) {
+                    let batch: Vec<UserId> = to_subscribe
+                        .drain(..to_subscribe.len().min(MAX_SUBSCRIBE_BATCH))
+                        .collect();
+                    submit_frames(&submission, subscribe_frames(book, host, nonce, &batch)).await;
+                } else {
+                    to_subscribe.clear();
+                }
+            }
             event = submit_event => match event {
-                Some(SubmitEvent::Ready) => {
+                Some(SubmitEvent::Ready { nonce }) => {
                     if let Submission::Anonymous(s) = &mut submission {
                         s.ready = true;
+                    }
+                    // Every address this device reads, and whatever is to
+                    // be made or deleted, on this connection.
+                    anon_nonce = Some(nonce);
+                    to_subscribe.clear();
+                    if let (Some(book), Some(host)) = (book, &address_host) {
+                        let mut live = lock(book).in_state(AddressState::Live);
+                        if live.len() > MAX_SUBSCRIPTIONS {
+                            warn!(
+                                "this device has {} mailbox addresses; the relay reads {MAX_SUBSCRIPTIONS} on one connection",
+                                live.len()
+                            );
+                            live.truncate(MAX_SUBSCRIPTIONS);
+                        }
+                        let mut frames = address_requests(book, host, &nonce);
+                        frames.extend(subscribe_frames(book, host, &nonce, &live));
+                        submit_frames(&submission, frames).await;
                     }
                     for frame in std::mem::take(&mut held_sequencer) {
                         if send_frame(&mut sink, &mut submission, frame.clone()).await == Handed::Waiting {
@@ -2676,6 +2930,24 @@ async fn session(
                     if let Submission::Anonymous(s) = &mut submission {
                         s.ready = false;
                     }
+                    anon_nonce = None;
+                    to_subscribe.clear();
+                }
+                Some(SubmitEvent::Deliver(envelope)) => {
+                    // Mail at one of this device's addresses: handled as
+                    // mail on this connection is, and acknowledged where
+                    // it came.
+                    let id = envelope.id.clone();
+                    debug!(%id, "envelope delivered at a mailbox address");
+                    if !take_delivery(setup, *envelope, holds, &mut sink, &mut lookups, &mut tail, ev_tx).await {
+                        return Ok(Exit::Disconnected("send failed".into()));
+                    }
+                    submit_frames(&submission, vec![ClientFrame::Ack { id }]).await;
+                }
+                Some(SubmitEvent::Address(frame)) => {
+                    if let Some(book) = book {
+                        address_answer(setup, book, *frame, &mut to_subscribe);
+                    }
                 }
                 // Every way of losing the anonymous connection for good
                 // ends here: the relay refusing it, or its task gone
@@ -2683,6 +2955,8 @@ async fn session(
                 // switching over itself), so --require-anonymous is
                 // honoured on every one.
                 Some(SubmitEvent::Refused) | None => {
+                    anon_nonce = None;
+                    to_subscribe.clear();
                     if setup.require_anonymous {
                         return Ok(Exit::Disconnected(
                             "the relay stopped taking anonymous submissions, and \
@@ -2705,6 +2979,14 @@ async fn session(
                     accepted(id, outbox, pending, fanouts, ev_tx).await;
                 }
                 Some(SubmitEvent::Rejected { id, code, message }) => {
+                    if code == ErrorCode::NotFound
+                        && let Some(fallback) = fall_back(setup, outbox, &id)
+                    {
+                        if !submit(&mut sink, &mut submission, fallback).await {
+                            return Ok(Exit::Disconnected("send failed".into()));
+                        }
+                        continue;
+                    }
                     refused(id, code, message, outbox, pending, fanouts, setup, ev_tx, &mut retry_at).await;
                 }
             },
@@ -2733,37 +3015,10 @@ async fn session(
                     ServerFrame::Deliver { envelope } => {
                         let id = envelope.id.clone();
                         debug!(%id, "envelope delivered by the relay");
-                        let mut heads = Vec::new();
-                        if let Some(held) = deliver(setup, envelope, ev_tx).await {
-                            // A plain body joins whatever its sender has
-                            // held back already, and waits behind it; if
-                            // nothing is, it goes through now, unless it
-                            // needs a lookup first: a session the peer
-                            // started has the key its handshake claimed
-                            // checked against the key the relay publishes,
-                            // so nothing is shown and no receipt goes into
-                            // a session the check may refuse
-                            // (`docs/design/dh-rotation.md` section 4.2),
-                            // and a linked device this client cannot place
-                            // has its account's list fetched.
-                            let sender = held.received.from;
-                            let queue = holds.queues.entry(sender).or_default();
-                            let idle = queue.is_empty();
-                            queue.push_back(held);
-                            if idle
-                                && let Some(target) = advance(setup, holds, sender, None, ev_tx, &mut heads).await
-                                && !ask(&mut sink, &mut lookups, holds, sender, target).await
-                            {
-                                return Ok(Exit::Disconnected("send failed".into()));
-                            }
+                        if !take_delivery(setup, envelope, holds, &mut sink, &mut lookups, &mut tail, ev_tx).await {
+                            return Ok(Exit::Disconnected("send failed".into()));
                         }
                         debug!(%id, "envelope handled; acknowledging");
-                        // The senders' view of the relay's log, to compare.
-                        for (peer, head) in heads {
-                            if !dispatch(tail.on_peer_head(peer, head), &mut sink, ev_tx).await {
-                                return Ok(Exit::Disconnected("send failed".into()));
-                            }
-                        }
                         // Ack either way so a poison envelope cannot wedge the mailbox.
                         if sink.send(text(&ClientFrame::Ack { id })).await.is_err() {
                             return Ok(Exit::Disconnected("ack failed".into()));
@@ -2773,6 +3028,14 @@ async fn session(
                         accepted(id, outbox, pending, fanouts, ev_tx).await;
                     }
                     ServerFrame::Rejected { id, code, message } => {
+                        if code == ErrorCode::NotFound
+                            && let Some(fallback) = fall_back(setup, outbox, &id)
+                        {
+                            if !submit(&mut sink, &mut submission, fallback).await {
+                                return Ok(Exit::Disconnected("send failed".into()));
+                            }
+                            continue;
+                        }
                         refused(id, code, message, outbox, pending, fanouts, setup, ev_tx, &mut retry_at).await;
                     }
                     ServerFrame::LookupResult {
@@ -2964,10 +3227,220 @@ async fn session(
                     ServerFrame::Challenge { .. } | ServerFrame::AuthOk { .. } => {
                         debug!("ignoring unexpected handshake frame mid-session");
                     }
+                    // Asked for on the anonymous connection only.
+                    ServerFrame::AddrOk { .. }
+                    | ServerFrame::AddrRejected { .. }
+                    | ServerFrame::Subscribed { .. } => {
+                        debug!("ignoring an address answer on the authenticated connection");
+                    }
                 }
             }
         }
     }
+}
+
+/// Open an envelope the relay delivered, on either connection, and take
+/// what it holds through [`Holds`]. `false` if the main connection broke.
+async fn take_delivery(
+    setup: &Setup,
+    envelope: Envelope,
+    holds: &mut Holds,
+    sink: &mut WsSink,
+    lookups: &mut Lookups,
+    tail: &mut Tail,
+    ev_tx: &mpsc::Sender<ClientEvent>,
+) -> bool {
+    let mut heads = Vec::new();
+    if let Some(held) = deliver(setup, envelope, ev_tx).await {
+        // A plain body joins whatever its sender has held back already,
+        // and waits behind it; if nothing is, it goes through now, unless
+        // it needs a lookup first: a session the peer started has the key
+        // its handshake claimed checked against the key the relay
+        // publishes, so nothing is shown and no receipt goes into a
+        // session the check may refuse (`docs/design/dh-rotation.md`
+        // section 4.2), and a linked device this client cannot place has
+        // its account's list fetched.
+        let sender = held.received.from;
+        let queue = holds.queues.entry(sender).or_default();
+        let idle = queue.is_empty();
+        queue.push_back(held);
+        if idle
+            && let Some(target) = advance(setup, holds, sender, None, ev_tx, &mut heads).await
+            && !ask(sink, lookups, holds, sender, target).await
+        {
+            return false;
+        }
+    }
+    // The senders' view of the relay's log, to compare.
+    for (peer, head) in heads {
+        if !dispatch(tail.on_peer_head(peer, head), sink, ev_tx).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Hand frames to the anonymous connection, when it is up. `false` if it
+/// is not, or its task has stopped (which its own event reports).
+async fn submit_frames(submission: &Submission, frames: Vec<ClientFrame>) -> bool {
+    let Submission::Anonymous(submitter) = submission else {
+        return false;
+    };
+    if !submitter.ready {
+        return false;
+    }
+    for frame in frames {
+        if !submitter.submit(frame).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// What the relay is to be asked about the address book's addresses on
+/// an anonymous connection whose challenge was `nonce`: each address being
+/// made, and each to be deleted (section 7.6).
+fn address_requests(book: &SharedAddresses, host: &str, nonce: &[u8; 32]) -> Vec<ClientFrame> {
+    let book = lock(book);
+    book.mine()
+        .iter()
+        .filter_map(|mine| {
+            let key = book.fetch_key(&mine.addr)?;
+            match mine.state {
+                AddressState::Creating => Some(ClientFrame::AddrCreate {
+                    addr: mine.addr,
+                    key: key.public(),
+                }),
+                AddressState::Deleting => Some(ClientFrame::AddrDelete {
+                    host: host.to_owned(),
+                    addr: mine.addr,
+                    sig: key.delete(host, nonce, &mine.addr),
+                }),
+                AddressState::Live => None,
+            }
+        })
+        .collect()
+}
+
+/// `subscribe` frames for `addrs`, each proof signed for this connection.
+fn subscribe_frames(
+    book: &SharedAddresses,
+    host: &str,
+    nonce: &[u8; 32],
+    addrs: &[UserId],
+) -> Vec<ClientFrame> {
+    let book = lock(book);
+    let proofs: Vec<AddressProof> = addrs
+        .iter()
+        .filter_map(|addr| {
+            let key = book.fetch_key(addr)?;
+            Some(AddressProof {
+                addr: *addr,
+                sig: key.subscribe(host, nonce, addr),
+            })
+        })
+        .collect();
+    proofs
+        .chunks(MAX_SUBSCRIBE_BATCH)
+        .map(|chunk| ClientFrame::Subscribe {
+            host: host.to_owned(),
+            addrs: chunk.to_vec(),
+        })
+        .collect()
+}
+
+/// Act on the relay's answer about one of this device's addresses.
+fn address_answer(
+    setup: &Setup,
+    book: &SharedAddresses,
+    frame: ServerFrame,
+    to_subscribe: &mut Vec<UserId>,
+) {
+    match frame {
+        ServerFrame::AddrOk { addr } => {
+            let made = {
+                let mut book = lock(book);
+                let before = book.get(&addr).map(|m| m.state);
+                let now = book.confirmed(&addr, false);
+                now.filter(|_| before == Some(AddressState::Creating))
+            };
+            // Made just now: read it, and tell the device it is for.
+            if let Some(mine) = made {
+                to_subscribe.push(mine.addr);
+                if let Some(client) = setup.handle.upgrade() {
+                    tokio::spawn(async move { client.address_made(mine).await });
+                }
+            }
+        }
+        ServerFrame::AddrRejected {
+            addr,
+            code,
+            message,
+        } => {
+            let Some(mine) = lock(book).get(&addr).cloned() else {
+                return;
+            };
+            match (mine.state, code) {
+                // The value is taken (by chance, or by somebody who
+                // learned it): another is drawn.
+                (AddressState::Creating, ErrorCode::Exists) => {
+                    lock(book).refused(&addr);
+                    if let Some(client) = setup.handle.upgrade() {
+                        tokio::spawn(async move {
+                            client.offer_address(mine.account, mine.device, false).await
+                        });
+                    }
+                }
+                // The relay no longer keeps it (it went unused past the
+                // message lifetime, or the relay lost it), or it is not
+                // this device's to read: forgotten, and a new one made
+                // and given in its place. The contact sending to the old
+                // one is told it is gone and falls back meanwhile.
+                (AddressState::Live, ErrorCode::NotFound | ErrorCode::BadSignature) => {
+                    lock(book).confirmed(&addr, true);
+                    if let Some(client) = setup.handle.upgrade() {
+                        tokio::spawn(async move {
+                            client.offer_address(mine.account, mine.device, false).await
+                        });
+                    }
+                }
+                (AddressState::Deleting, ErrorCode::NotFound) => {
+                    lock(book).confirmed(&addr, true);
+                }
+                (state, code) => {
+                    // Asked again on the next connection.
+                    debug!(
+                        "the relay refused a mailbox address request ({state:?}): {message} ({code:?})"
+                    );
+                }
+            }
+        }
+        ServerFrame::Subscribed { count } => {
+            debug!("reading {count} mailbox address(es) on the anonymous connection");
+        }
+        _ => {}
+    }
+}
+
+/// The relay refused envelope `id` as for nobody it knows: if it was
+/// sealed to a contact's address, the address is gone, so it is forgotten
+/// and the twin sealed to their device takes the envelope's place. The
+/// twin, to send now; `None` for any other envelope.
+fn fall_back(setup: &Setup, outbox: &mut Outbox, id: &str) -> Option<Envelope> {
+    let (address, fallback) = outbox.fall_back(id)?;
+    let book = setup.addresses.as_ref()?;
+    let device = lock(book).forget_address(&address);
+    debug!("an address a contact gave is gone; sending to their device instead");
+    // Ask them for a new one, with the one they have from this device.
+    if let Some(device) = device {
+        let account = lock(book).mine_for(&device).map(|m| m.account);
+        if let Some(account) = account
+            && let Some(client) = setup.handle.upgrade()
+        {
+            tokio::spawn(async move { client.offer_address(account, device, true).await });
+        }
+    }
+    Some(fallback)
 }
 
 /// Our bundle, with prekeys when we keep sessions.
@@ -3318,6 +3791,7 @@ async fn refused(
         }
         lock(&setup.known.bundles).remove(&copy.device);
         lock(&setup.known.checks).remove(&copy.account);
+        setup.known.drop_addresses(&copy.device);
         let _ = ev_tx
             .send(ClientEvent::DeviceGone {
                 account: copy.account,
@@ -3372,7 +3846,14 @@ async fn deliver(
     ev_tx: &mpsc::Sender<ClientEvent>,
 ) -> Option<Held> {
     let id = envelope.id.clone();
-    let opened = match open_bytes(&setup.identity, &envelope) {
+    // To this device's id, or to an address it made (section 7.6).
+    let owns = |addr: &UserId| {
+        setup
+            .addresses
+            .as_ref()
+            .is_some_and(|book| lock(book).owns(addr))
+    };
+    let opened = match open_bytes_at(&setup.identity, &envelope, owns) {
         Ok(opened) => opened,
         Err(e) => {
             warn!("dropping undecryptable envelope {id}: {e}");
@@ -3385,6 +3866,10 @@ async fn deliver(
         }
     };
     let from = opened.from;
+    // Mail at an address is this device's as much as mail at its id, and
+    // is reported as to its id: which address it came to is between this
+    // device and the relay.
+    let to = setup.identity.user_id();
     // The key a handshake the peer started claimed as their own, when this
     // envelope carried one. Set on the one path that continues past the
     // match, the session body; every other path returns from inside it.
@@ -3403,7 +3888,7 @@ async fn deliver(
                 received: Received {
                     envelope_id: id,
                     from,
-                    to: opened.to,
+                    to,
                     signed: opened.signed,
                     forward_secret: false,
                     sent_at_ms,
@@ -3438,6 +3923,17 @@ async fn deliver(
             );
             match result {
                 Ok((plain, established)) => {
+                    // A session the device started afresh: it may be a
+                    // reinstall or a restore, which keeps none of the
+                    // addresses it made, so the one it gave this device
+                    // is no longer read. Forgotten; it is asked for a new
+                    // one (`docs/design/addresses.md`, "Backups and
+                    // restore").
+                    if established.is_some()
+                        && let Some(book) = &setup.addresses
+                    {
+                        lock(book).forget_theirs(&from);
+                    }
                     claimed = established;
                     (plain, true)
                 }
@@ -3491,7 +3987,7 @@ async fn deliver(
             let received = Received {
                 envelope_id: id,
                 from,
-                to: opened.to,
+                to,
                 signed: opened.signed,
                 forward_secret,
                 sent_at_ms,
@@ -4014,10 +4510,44 @@ async fn plain_received(
                 .note_revoked(revocation.account, revocation.device);
             let _ = ev_tx.send(ClientEvent::DeviceRevoked { revocation }).await;
         }
+        Content::Address { addr, ask } => {
+            // A contact's device gave this one an address to seal to in
+            // place of its id. Taken from contacts only: what a stranger
+            // asks for makes nothing on the relay.
+            let Some(book) = &setup.addresses else {
+                return;
+            };
+            if !is_contact(setup, &account) {
+                debug!(
+                    "a mailbox address from {}…, not a contact; ignored",
+                    account.short()
+                );
+                return;
+            }
+            lock(book).set_theirs(from, addr);
+            if let Some(client) = setup.handle.upgrade() {
+                tokio::spawn(async move { client.offer_address(account, from, ask).await });
+            }
+        }
         content => {
             if let Some(event) = lifecycle_event(&content) {
                 let _ = ev_tx.send(event).await;
                 return;
+            }
+            // A contact's device that understands addresses and has none
+            // from this one, or has given none: one is offered (section
+            // 7.6), at most once a day where there is nothing to make.
+            if caps.iter().any(|c| c == capability::ADDRESSES)
+                && let Some(book) = &setup.addresses
+                && is_contact(setup, &account)
+            {
+                let wanted = {
+                    let book = lock(book);
+                    book.mine_for(&from).is_none() || book.should_ask(&from, now_ms())
+                };
+                if wanted && let Some(client) = setup.handle.upgrade() {
+                    tokio::spawn(async move { client.offer_address(account, from, false).await });
+                }
             }
             if let Some(head) = head
                 && head_taken(setup, &account, &from)
@@ -4063,6 +4593,14 @@ async fn plain_received(
                 .await;
         }
     }
+}
+
+/// Whether `account` is one of the front end's contacts.
+fn is_contact(setup: &Setup, account: &UserId) -> bool {
+    setup
+        .contact_keys
+        .as_ref()
+        .is_some_and(|keys| lock(keys).contains_key(account))
 }
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -4301,6 +4839,15 @@ fn tamed(frame: ServerFrame) -> ServerFrame {
             code,
             message: relay_text(&message),
         },
+        ServerFrame::AddrRejected {
+            addr,
+            code,
+            message,
+        } => ServerFrame::AddrRejected {
+            addr,
+            code,
+            message: relay_text(&message),
+        },
         other => other,
     }
 }
@@ -4319,7 +4866,7 @@ mod tests {
         let alice = Identity::generate();
         let mallory = Identity::generate();
         let laptop = Identity::generate();
-        let known = Known::new(None);
+        let known = Known::new(None, None);
         let certificate = alice
             .certify_device(&laptop.user_id(), "laptop", 1)
             .unwrap();

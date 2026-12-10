@@ -55,6 +55,7 @@
 //! Deniability applies to v4 sessions; v1 and v2 bodies are still signed,
 //! and so are MLS messages.
 
+pub mod address;
 pub mod blob;
 pub mod bundle;
 pub mod device;
@@ -77,8 +78,8 @@ pub use bundle::KeyBundle;
 pub use device::{ContactAction, DeviceCertificate, DeviceRevocation, Provision, Sync};
 pub use envelope::{
     Body, Content, Envelope, MAX_BODY_BYTES, MAX_CIPHERTEXT_BYTES, Message, Opened, RatchetBody,
-    Sequence, open, open_bytes, seal, seal_bytes, seal_bytes_unsigned, seal_bytes_unsigned_to,
-    seal_with,
+    Sequence, open, open_bytes, open_bytes_at, seal, seal_bytes, seal_bytes_at,
+    seal_bytes_unsigned, seal_bytes_unsigned_to, seal_with,
 };
 pub use error::ProtocolError;
 pub use group::{GroupBody, GroupId, GroupKind, GroupPlaintext, SilverGroup};

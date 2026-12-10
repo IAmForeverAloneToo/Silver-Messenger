@@ -50,7 +50,30 @@ The releases, newest first; each version links to its entry.
 
 ## Unreleased
 
+**Upgrading.** The relay keeps mailbox addresses in a table of its own,
+made at its first start; the schema stays at 3. Its backups move to
+format 3, which carries the addresses: an older relay refuses to restore
+one, and this one still restores formats 1 and 2. A relay rolled back
+to an older version leaves the addresses and the mail queued at them
+where it cannot reach them, and clients fall back to sending to device
+ids as each address turns out to be gone. Turning addresses off
+(`--address-creations-per-hour 0`) stops new ones; those that exist
+are still delivered to until they go unused for 30 days.
+
 ### Added
+
+- Private mailbox addresses (`docs/PROTOCOL.md` sections 4.8 and 7.6,
+  `docs/design/addresses.md`): each device gives each device of each
+  contact an address of its own, made and read on the anonymous
+  connection, and contacts seal to it instead of the device's id, so the
+  relay's database, and a backup of it, no longer says who each message
+  is for. A gone address falls back to the device's id; a block deletes
+  the addresses given to the blocked contact's devices on the relay, so
+  their mail is refused there. New relay feature and body capability
+  `addresses`, relay settings `--address-creations-per-hour`,
+  `--max-addresses`, `--max-address-messages` and `--max-address-mib`,
+  and metrics for them. Additive under section 15.1: older clients and
+  relays go on as before, and Tor stays optional.
 
 - Protocol v4 is frozen for 1.x (roadmap item 56): `docs/PROTOCOL.md`
   section 15 says what a 1.x release may still add, each addition used
