@@ -117,6 +117,7 @@ clients.
 
 | Version | What the relay's upgrade changes |
 | --- | --- |
+| [1.1.0](#110) | Group mailboxes: tables of their own, the backup format moves to 4; the schema stays at 3 |
 | [1.0.0](#100) | Private mailbox addresses: a table of their own, the backup format moves to 3; the schema stays at 3 |
 | [0.25.0](#0250) | axum-server 0.9.2 only; the schema stays at 3 and the backup format at 2 |
 | [0.24.1](#0241) | Dependency updates only (axum-server 0.9, redb 4.5); the schema stays at 3 and the backup format at 2 |
@@ -135,6 +136,29 @@ clients.
 | [0.9.0](#090) | The schema moves to 3 and the backup format to 2; rolling back to 0.8.0 needs a restore |
 | [0.8.0](#080) | The schema moves to 2, the key transparency log; rolling back to 0.7.0 needs a restore |
 | [0.7.0](#070) | TLS in the relay, the admin socket, the schema version (1), metrics and JSON logs, arm64 and a container image |
+
+### 1.1.0
+
+* **Relay: recommended.** Group mailboxes
+  ([PROTOCOL.md](PROTOCOL.md) section 13.11). The relay makes tables
+  for them at its first start; the schema stays at 3. New settings
+  `--no-group-mailbox`, `--max-group-items` and
+  `--max-group-mailbox-mib`, with defaults that need no change
+  ([OPERATING.md](OPERATING.md)), and metrics for them. Group items
+  count toward `--mailbox-storage-mib` with the rest of the mail.
+* **Backups** move to format 4, which carries the group mailboxes. This
+  version still restores formats 1 to 3; an older relay refuses a
+  format 4 backup.
+* **What a client may see.** Clients from this version file group
+  messages in the group's mailbox and read them there; a member whose
+  client is older is sent envelopes as before, so a group moves over
+  one member at a time. `--no-group-mailbox` takes the feature away,
+  and clients go back to envelopes on their own.
+* **Rolling back** to 1.0.0 needs no restore, but the group items are
+  left where 1.0.0 cannot reach them, and clients go back to sealing
+  group messages to every member. A member who had not yet read a
+  commit from the mailbox when the relay rolled back rejoins the group
+  ([PROTOCOL.md](PROTOCOL.md) section 13.8).
 
 ### 1.0.0
 

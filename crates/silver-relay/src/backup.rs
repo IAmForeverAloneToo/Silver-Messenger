@@ -180,7 +180,8 @@ enum Record {
         addr: Vec<u8>,
         json: Vec<u8>,
     },
-    /// Format 4: group mailboxes, their items, capabilities and usage.
+    /// Format 4: group mailboxes, their items, capabilities and usage
+    /// (1.1.0).
     GroupItem {
         group: Vec<u8>,
         seq: u64,
