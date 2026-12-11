@@ -14,6 +14,7 @@ The releases, newest first; each version links to its entry.
 
 | Version | Date | What it was |
 | --- | --- | --- |
+| [1.2.0](#120---2026-12-11) | 2026-12-11 | Pictures in the chat, adding someone by a short code, backups that run on their own, and Tor built into the client |
 | [1.1.0](#110---2026-12-10) | 2026-12-10 | Group mailboxes: a group message filed once, and the relay no longer holding who is in each group |
 | [1.0.0](#100---2026-12-10) | 2026-12-10 | The first stable release: protocol v4 frozen, a support policy, and private mailbox addresses |
 | [0.25.0](#0250---2026-11-13) | 2026-11-13 | A security review of the client, groups and the security key, with every finding the code could fix fixed |
@@ -50,7 +51,7 @@ The releases, newest first; each version links to its entry.
 | [0.2.0](#020---2026-09-04) | 2026-09-04 | Phase 2: the trust model completed |
 | [0.1.0](#010---2026-09-04) | 2026-09-04 | First tagged release |
 
-## Unreleased
+## 1.2.0 - 2026-12-11
 
 Received files show what they are, and pictures are drawn in the chat;
 a JPEG or PNG is sent without its location and camera details. And

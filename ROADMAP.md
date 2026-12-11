@@ -12,7 +12,7 @@ Numbers never move: the code, the tests and the audit reports cite them.
 
 ## Where it stands
 
-68 items in 11 phases, 63 shipped. What is open, and what each waits on:
+68 items in 11 phases, 64 shipped. What is open, and what each waits on:
 
 | # | Item | Waits on |
 | --- | --- | --- |
@@ -22,7 +22,6 @@ Numbers never move: the code, the tests and the audit reports cite them.
 | 49 | [Usernames scoped to a relay](#49-usernames-scoped-to-a-relay) | a need that has not appeared; parked |
 | 64 | [The identity key somewhere the memory is not](#64-the-identity-key-somewhere-the-memory-is-not) | a decision; not a condition of 1.0 |
 | 67 | [Unlocking with a security key](#67-unlocking-with-a-security-key) | a real key tried by hand on Windows 11 and through the Windows 10 helper, then a release; not a condition of 1.0 |
-| 68 | [Safer contact onboarding](#68-safer-contact-onboarding) | a release |
 
 Phases: [1](#phase-1-make-what-exists-reliable) make what exists
 reliable · [2](#phase-2-complete-the-trust-model) complete the trust
@@ -813,7 +812,7 @@ with the questions that come in.
 | 65 | [The documents](#65-the-documents) | L | Shipped in 0.18.1 |
 | 66 | [The two files outside the generation record](#66-the-two-files-outside-the-generation-record) | S | Shipped in 0.19.0 |
 | 67 | [Unlocking with a security key](#67-unlocking-with-a-security-key) | L | Open: the code is in, a real key by hand next |
-| 68 | [Safer contact onboarding](#68-safer-contact-onboarding) | L | Open: the code is in, a release next |
+| 68 | [Safer contact onboarding](#68-safer-contact-onboarding) | L | Shipped in 1.2.0 |
 
 ### 55. Independent review
 
@@ -1171,7 +1170,7 @@ identity key (item 64), and not a condition of 1.0.
 
 ### 68. Safer contact onboarding
 
-Open (L): the code is in; it ships with the next release.
+Shipped in 1.2.0 (L).
 
 Adding someone safely without comparing sixty digits, and getting an
 account back after a lost computer. Checking a safety number says when
@@ -1195,7 +1194,7 @@ argument and the choices are in
   draft's test vectors, the relay's `pairing` feature with its limits,
   `/invite code`, `/add code` and `/pair`; relay-attack cases, a fuzz
   target, `docs/vectors/pairing.json`.
-- [ ] 68.4 The release, with its upgrade note.
+- [x] 68.4 The release, with its upgrade note.
 
 ## Standing rules
 

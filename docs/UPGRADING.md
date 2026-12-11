@@ -117,6 +117,7 @@ clients.
 
 | Version | What the relay's upgrade changes |
 | --- | --- |
+| [1.2.0](#120) | Pairing by short code (in memory only), limits for shared addresses; the schema stays at 3, the backup format at 4 |
 | [1.1.0](#110) | Group mailboxes: tables of their own, the backup format moves to 4; the schema stays at 3 |
 | [1.0.0](#100) | Private mailbox addresses: a table of their own, the backup format moves to 3; the schema stays at 3 |
 | [0.25.0](#0250) | axum-server 0.9.2 only; the schema stays at 3 and the backup format at 2 |
@@ -136,6 +137,53 @@ clients.
 | [0.9.0](#090) | The schema moves to 3 and the backup format to 2; rolling back to 0.8.0 needs a restore |
 | [0.8.0](#080) | The schema moves to 2, the key transparency log; rolling back to 0.7.0 needs a restore |
 | [0.7.0](#070) | TLS in the relay, the admin socket, the schema version (1), metrics and JSON logs, arm64 and a container image |
+
+### 1.2.0
+
+* **Relay: recommended.** Pairing by short code
+  ([PROTOCOL.md](PROTOCOL.md) section 7.7): the relay offers the
+  feature `pairing` and passes a few short messages between two
+  connections that never log in. Pairings live in memory only, for ten
+  minutes at most, so nothing changes on disk: the schema stays at 3,
+  the backup format at 4, and a restart drops the pairings in progress.
+  New settings `--pairings-per-hour` and `--max-pairings`, with
+  defaults that need no change ([OPERATING.md](OPERATING.md)), and
+  metrics for them. Pairing needs anonymous submission; with
+  `--anonymous-sends-per-minute 0` or `--pairings-per-hour 0` the relay
+  stops offering it.
+* **Relays with users over Tor.** `--shared-addresses <FILE>` names
+  addresses many people share (Tor exits, or `127.0.0.1` behind an
+  onion service), with `--shared-connections-per-address` and
+  `--shared-registrations-per-hour` for them. Nothing is shared until
+  you name a file; how to fill it is in "Tor users and limits" in
+  [OPERATING.md](OPERATING.md). The installer adds none of these to
+  `relay.env`, and the unit file is unchanged.
+* **What a client may see.** `/invite code` and `/add code` work only
+  on a relay that offers `pairing`; on an older one the client says the
+  relay does not offer it and points at the invite link. Clients from
+  this version can reach the relay through Tor built into them, which
+  looks to the relay like any other connection from a Tor exit.
+* **Clients.**
+  * Built-in Tor is in the release `silver`, off until a person turns
+    it on (`--tor`, or "built-in Tor" at the first start's proxy
+    question). Going back to 1.1.0 or earlier with it on loses it: an
+    older client does not know the setting and connects directly. Turn
+    it off first (`silver --no-tor`) and set `--proxy` to a Tor of your
+    own, then `silver update --rollback`. Restoring a backup that has
+    it on into an older client does the same.
+  * A backup made by this version opens in 1.0 and 1.1, which restore
+    what they know of it; one under recovery words opens there by typing
+    the words as its passphrase. `/backup setup <folder>` plans backups
+    that run on their own.
+  * A contact removed and added again no longer loses the first
+    messages of the return. The fix applies to contacts added from this
+    version on; one added before is fixed the next time they are added.
+* **Rolling back** to 1.1.0 needs no restore. The relay stops offering
+  `pairing`, pairings in progress are dropped, and clients go back to
+  invite links. 1.1.0 reads only the variables it knows, so the new
+  settings in `relay.env` are ignored rather than refused, and Tor users
+  meet the ordinary per-address limits again; give them as variables,
+  not as flags on the command line, if a rollback may come.
 
 ### 1.1.0
 
