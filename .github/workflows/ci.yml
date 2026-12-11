@@ -132,8 +132,10 @@ jobs:
       - run: cargo audit --file Cargo.lock $NOT_BUILT $NOT_RUN $WITH_TOR
       # The fuzz targets have their own lockfile and their own tree; it is
       # not in a release, but a vulnerability there is still worth knowing
-      # about (SM-S-07).
-      - run: cargo audit --file fuzz/Cargo.lock $NOT_BUILT $NOT_RUN
+      # about (SM-S-07). The fuzz targets build no Tor, and libsqlite3-sys
+      # (RUSTSEC-2026-0459) is in their lock file only through OpenMLS's
+      # optional SQLite store, which nothing here uses: in no build.
+      - run: cargo audit --file fuzz/Cargo.lock $NOT_BUILT $NOT_RUN --ignore RUSTSEC-2026-0459
 
   test:
     name: test (${{ matrix.os }})
