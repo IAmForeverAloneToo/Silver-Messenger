@@ -4,3 +4,6 @@ crates/silver-tui/tests/snapshots/* text eol=lf
 # The client's compatibility fixtures are files a released version wrote,
 # read back byte for byte; no line ending of theirs is to be converted.
 crates/silver-client/tests/fixtures/** -text
+# The recovery word list is checked against its published SHA-256, so it
+# keeps the line endings it was published with.
+crates/silver-protocol/src/words/english.txt text eol=lf
