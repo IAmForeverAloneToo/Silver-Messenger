@@ -1249,6 +1249,13 @@ pub fn stamp(timestamp_ms: u64) -> String {
         .unwrap_or_else(|| "--:--".into())
 }
 
+/// A day, for saying when something was done: `3 Dec 2026`.
+pub fn day(timestamp_ms: u64) -> String {
+    local(timestamp_ms, &TimeZone::system())
+        .map(|t| t.strftime("%-d %b %Y").to_string())
+        .unwrap_or_else(|| "an unknown day".into())
+}
+
 /// The date rule's text: today and yesterday by name, the rest in full.
 fn day_label(day: Date, today: Date) -> String {
     let full = day.strftime("%A %-d %B %Y");

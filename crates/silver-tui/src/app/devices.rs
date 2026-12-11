@@ -1050,8 +1050,16 @@ impl App {
             }
             ContactAction::Verify { user, verified } => {
                 if let Some(index) = self.contact_index(&user) {
-                    self.contacts[index].verified = verified;
-                    self.contacts[index].verified_by = verified.then_some(by);
+                    if verified {
+                        self.contacts[index].mark_verified(
+                            silver_client::VerifiedHow::Synced,
+                            silver_protocol::now_ms(),
+                            Some(by),
+                        );
+                    } else {
+                        self.contacts[index].verified = false;
+                        self.contacts[index].verified_by = None;
+                    }
                     self.persist_contacts();
                 }
             }

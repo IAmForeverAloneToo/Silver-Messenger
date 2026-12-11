@@ -1,10 +1,12 @@
 //! Application state, key handling and command dispatch.
 
+mod backup;
 mod bounds;
 mod devices;
 mod everyday;
 mod groups;
 mod journal;
+mod pairing;
 mod typing;
 
 use std::collections::{HashMap, HashSet};
@@ -506,6 +508,10 @@ impl RecentIds {
 /// Results of background work spawned by the UI.
 #[allow(clippy::large_enum_variant)] // a looked-up bundle carries ML-KEM keys
 enum Internal {
+    /// Background work on a backup finished (`/backup`).
+    Backup(backup::BackupOutcome),
+    /// A pairing by short code moved on (`/invite code`, `/add code`).
+    Pair(silver_client::pairing::PairEvent),
     /// The releases page answered `/update` or the daily check: a newer
     /// release, none, or why it could not be asked.
     UpdateChecked(Result<Option<silver_client::update::Release>, String>),
@@ -515,6 +521,10 @@ enum Internal {
         user_id: UserId,
         alias: Option<String>,
         result: Result<Option<KeyBundle>, ClientError>,
+        /// Mark the contact verified this way once the key is in: a
+        /// pairing whose code the person says was read in person or on a
+        /// call.
+        mark: Option<silver_client::VerifiedHow>,
     },
     SendDone {
         peer: UserId,
@@ -851,6 +861,15 @@ pub struct App {
     expiry_dirty: bool,
     /// Edits, reactions and deletions for messages not held yet.
     late: Vec<everyday::LateUpdate>,
+    /// A backup is being written, or recovery words stretched.
+    backup_running: bool,
+    /// A pairing by short code in progress, or its offer waiting for an
+    /// answer.
+    pairing: Option<pairing::Pairing>,
+    /// A planned backup failed; not tried again before this.
+    backup_retry_at: Option<Instant>,
+    /// When the plan was last looked at for a backup due.
+    last_backup_check: Instant,
     /// Conversations whose file holds lines older than the window in
     /// memory (`bounds::HISTORY_WINDOW`).
     has_older: HashSet<Conversation>,
@@ -1109,6 +1128,10 @@ impl App {
             next_expiry: None,
             expiry_dirty: true,
             late: Vec::new(),
+            backup_running: false,
+            pairing: None,
+            backup_retry_at: None,
+            last_backup_check: Instant::now() - Duration::from_secs(3600),
             has_older,
             reader: false,
             journal: Vec::new(),
@@ -1168,6 +1191,7 @@ impl App {
                 "Getting started:",
                 "  1. Share your id: /invite shows it as a link and a QR code, /copy id puts it on the clipboard.",
                 "  2. Add someone with /add <their id or link>, or open their request in the chat list when they write first and answer it.",
+                "     Together, or on a call? /invite code shows a short code; they type /add code and it, and you each have the other, verified.",
                 "  3. Type to chat. /send <path> sends a file. Tab completes commands and paths; F1 shows everything.",
             ] {
                 app.system(Level::Info, line);
@@ -1181,6 +1205,7 @@ impl App {
                 format!("{waiting} request(s) waiting in the chat list; /requests lists them."),
             );
         }
+        app.remind_backup();
         // Plain copies a previous run left behind (a crash, a kill).
         app.remove_open_copies();
         // Seed the receive path with the keys pinned for each contact
@@ -1261,6 +1286,7 @@ impl App {
                     self.sweep_if_due();
                     self.prune_late();
                     self.prune_previews();
+                    self.backup_if_due();
                     if let Some(after) = self.lock_after
                         && self.can_lock() && self.last_activity.elapsed() >= after {
                             self.lock_requested = true;
@@ -2495,11 +2521,7 @@ impl App {
                         .to_owned(),
                 );
             }
-            lines.push(if contact.verified {
-                "verified: yes, by comparing safety numbers".to_owned()
-            } else {
-                "verified: no (/verify shows the safety number to compare)".to_owned()
-            });
+            lines.push(verified_line(contact));
             if contact.revoked {
                 lines.push("identity: revoked; nothing can be sent to it".to_owned());
             }
@@ -3113,12 +3135,20 @@ impl App {
             "invite" | "link" | "qr" if rest.first().is_some_and(|a| *a == "copy") => {
                 self.cmd_copy(&["link"])
             }
+            "invite" if rest.first().is_some_and(|a| a.eq_ignore_ascii_case("code")) => {
+                self.cmd_invite_code(&rest[1..])
+            }
             "invite" | "link" | "qr" => self.cmd_invite(),
             "copy" => self.cmd_copy(&rest),
+            "add" if rest.first().is_some_and(|a| a.eq_ignore_ascii_case("code")) => {
+                self.cmd_add_code(&rest[1..])
+            }
             "add" => self.cmd_add(&rest),
+            "pair" | "pairing" => self.cmd_pair(&rest),
             "alias" | "rename" => self.cmd_alias(&rest),
             "remove" | "rm" => self.cmd_remove(),
             "verify" => self.cmd_verify(&rest),
+            "backup" | "backups" => self.cmd_backup(&rest),
             "refresh" => self.cmd_refresh(),
             "session" => self.cmd_session(),
             "receipts" => self.cmd_receipts(&rest),
@@ -3541,6 +3571,17 @@ impl App {
     /// Fetch a contact's key bundle in the background; the result arrives
     /// as [`Internal::LookupDone`].
     fn lookup_contact(&mut self, user_id: UserId, alias: Option<String>) {
+        self.lookup_contact_marked(user_id, alias, None);
+    }
+
+    /// [`App::lookup_contact`], marking the contact verified as `mark`
+    /// says once their key is in.
+    fn lookup_contact_marked(
+        &mut self,
+        user_id: UserId,
+        alias: Option<String>,
+        mark: Option<silver_client::VerifiedHow>,
+    ) {
         let client = self.client.clone();
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {
@@ -3550,6 +3591,7 @@ impl App {
                     user_id,
                     alias,
                     result,
+                    mark,
                 })
                 .await;
         });
@@ -3818,14 +3860,17 @@ impl App {
     /// the old key were made inactive when that one was established.
     fn note_key_change_keeping_sessions(&mut self, index: usize, new: KeyBundle) {
         let name = self.contacts[index].display_name();
-        let was_verified = self.contacts[index].verified;
         self.contacts[index].pin(Some(new));
-        self.contacts[index].set_verified(false);
+        let was_verified = self.contacts[index].note_key_change(silver_protocol::now_ms());
         self.persist_contacts();
+        // The safety number is made of the identity key, which has not
+        // changed, so comparing it again would pass whatever the reason.
+        // The one check that tells a rekey from a stolen identity key is
+        // asking the person.
         self.system(
             Level::Warn,
             format!(
-                "KEY CHANGE: {name}'s encryption key is different from the one you had. It is signed by their identity, so either they replaced it (/rekey, or a reinstall) or their identity key is compromised. Confirm with them and run /verify before trusting it{}.",
+                "KEY CHANGE: {name}'s encryption key is different from the one you had. It is signed by their identity, so either they replaced it (/rekey, or a reinstall) or their identity key is compromised. Your safety number with them has not changed, so comparing it again cannot tell these apart: ask them, by voice or in person, whether they ran /rekey or reinstalled, and if they did, /verify ok{}.",
                 if was_verified { " (verified mark cleared)" } else { "" }
             ),
         );
@@ -3842,6 +3887,24 @@ impl App {
         let peer = contact.user_id;
         match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
             None => {
+                if let Some(changed) = contact.key_changed_at_ms {
+                    // The number has not moved: it is made of the
+                    // identity key. Reading it again would pass whether
+                    // the change was theirs or a thief's.
+                    let compared = contact
+                        .verified_at_ms
+                        .map(|at| format!(" on {}", crate::ui::day(at)))
+                        .unwrap_or_default();
+                    self.system(
+                        Level::Warn,
+                        format!(
+                            "Your safety number with {name} is the one you compared{compared}: it is made of their identity key, which has not changed. What changed, on {}, is their encryption key. Ask them, by voice or in person, whether they ran /rekey or reinstalled. If they did, /verify ok; if they did not, their identity key may be in someone else's hands: do not trust this contact.",
+                            crate::ui::day(changed)
+                        ),
+                    );
+                    self.select(0);
+                    return;
+                }
                 let number = silver_protocol::safety_number(&self.account, &peer);
                 let groups: Vec<&str> = number.split(' ').collect();
                 let status = if contact.verified {
@@ -3851,10 +3914,13 @@ impl App {
                 };
                 self.system(
                     Level::Info,
-                    format!("Safety number with {name} ({status}). Read it to each other by voice or in person; it must match on both sides:"),
+                    format!("Safety number with {name} ({status}). Read it to each other by voice or in person; all three rows must match on both sides:"),
                 );
-                for row in groups.chunks(4) {
-                    self.system(Level::Info, format!("    {}", row.join("  ")));
+                for (row, groups) in groups.chunks(4).enumerate() {
+                    self.system(
+                        Level::Info,
+                        format!("  {}.  {}", row + 1, groups.join("  ")),
+                    );
                 }
                 self.system(
                     Level::Info,
@@ -3889,6 +3955,26 @@ impl App {
             }
             Some(_) => self.toast("Usage: /verify, /verify ok, /verify no"),
         }
+    }
+
+    /// Mark the contact at `index` verified, when a pairing said to: the
+    /// code went between the two in person or on a call.
+    fn mark_paired(&mut self, index: usize, mark: Option<silver_client::VerifiedHow>) {
+        let Some(how) = mark else { return };
+        let peer = self.contacts[index].user_id;
+        self.contacts[index].mark_verified(how, now_ms(), None);
+        self.persist_contacts();
+        self.sync_contact(silver_protocol::device::ContactAction::Verify {
+            user: peer,
+            verified: true,
+        });
+        let name = self.contacts[index].display_name();
+        let glyph = self.glyphs.verified;
+        self.system(
+            Level::Info,
+            format!("Marked {name} as verified {glyph}: the code you read to each other matched."),
+        );
+        self.toast(format!("{name} added and verified {glyph}"));
     }
 
     fn cmd_alias(&mut self, args: &[&str]) {
@@ -4195,7 +4281,7 @@ impl App {
         if !confirmed {
             self.system(
                 Level::Warn,
-                "This replaces your encryption key and keeps your identity: your safety number does not change, and no restart is needed. Your next message to each contact starts a fresh session under the new key, and they see a KEY CHANGE notice with their verified mark for you cleared, so tell them and /verify again; every group refreshes your entry. Do it if your encryption key may have been read (the threat model says what it is worth); nothing you already received is lost, and the old key goes on opening what was sealed to it for 30 days. Run /rekey confirm to go ahead.",
+                "This replaces your encryption key and keeps your identity: your safety number does not change, and no restart is needed. Your next message to each contact starts a fresh session under the new key, and they see a KEY CHANGE notice with their verified mark for you cleared, so tell them it was you; the safety number stays the same; every group refreshes your entry. Do it if your encryption key may have been read (the threat model says what it is worth); nothing you already received is lost, and the old key goes on opening what was sealed to it for 30 days. Run /rekey confirm to go ahead.",
             );
             self.toast("Type /rekey confirm to replace your encryption key.");
             return;
@@ -4247,7 +4333,7 @@ impl App {
         self.system(
             Level::Info,
             format!(
-                "Encryption key replaced; your identity and safety number are what they were. Your next message to each contact starts a fresh session under the new key; they see a KEY CHANGE notice and their verified mark for you clears, so tell them, and /verify again. {groups} group{} will refresh your entry. The old key goes on opening what was sealed to it for 30 days, then is erased.",
+                "Encryption key replaced; your identity and safety number are what they were. Your next message to each contact starts a fresh session under the new key; they see a KEY CHANGE notice and their verified mark for you clears, so tell them it was you. {groups} group{} will refresh your entry. The old key goes on opening what was sealed to it for 30 days, then is erased.",
                 if groups == 1 { "" } else { "s" },
             ),
         );
@@ -4366,6 +4452,18 @@ impl App {
             return;
         }
         let peer = self.contacts[index].user_id;
+        if !self.contacts[index].verified && !self.contacts[index].verify_hint_shown {
+            // Once per contact, at the first message, and never again: a
+            // reminder that repeats is one people learn to skip.
+            self.contacts[index].verify_hint_shown = true;
+            let name = self.contacts[index].display_name();
+            self.system(
+                Level::Info,
+                format!(
+                    "{name} is not verified yet. When you next talk by voice or in person, /verify shows the safety number to compare."
+                ),
+            );
+        }
         self.new_marker = None; // answered: nothing is "new" any more
         self.send_content_to(peer, Content::text(text));
     }
@@ -4447,6 +4545,8 @@ impl App {
 
     fn handle_internal(&mut self, ev: Internal) {
         match ev {
+            Internal::Backup(outcome) => self.on_backup(outcome),
+            Internal::Pair(event) => self.on_pair(event),
             Internal::UpdateChecked(Ok(Some(release))) => self.prepare_update(release),
             Internal::UpdateChecked(Ok(None)) => {
                 self.update = UpdateState::Idle;
@@ -4469,6 +4569,7 @@ impl App {
                 user_id,
                 alias,
                 result,
+                mark,
             } => {
                 // Done: "Looking up…" no longer says what is happening.
                 if self
@@ -4492,12 +4593,14 @@ impl App {
                                     self.contacts[index].pin(Some(new));
                                     self.persist_contacts();
                                     self.system(Level::Info, format!("Got {name}'s key."));
+                                    self.mark_paired(index, mark);
                                 }
                                 (Some(old), Some(new)) if old.dh_public == new.dh_public => {
                                     // Same identity; keep the fresher prekeys.
                                     self.contacts[index].pin(Some(new));
                                     self.persist_contacts();
                                     self.toast(format!("{name}'s key is unchanged."));
+                                    self.mark_paired(index, mark);
                                 }
                                 (Some(_), Some(new)) => self.note_key_change(index, new),
                             }
@@ -4527,8 +4630,18 @@ impl App {
                             } else {
                                 self.keep_open(open);
                             }
-                            if found {
+                            if found && mark.is_some() {
                                 self.system(Level::Info, format!("Added {name} ({user_id})"));
+                                self.mark_paired(self.contacts.len() - 1, mark);
+                            } else if found {
+                                self.system(Level::Info, format!("Added {name} ({user_id})"));
+                                // The id is the key, so the one moment
+                                // someone can get between two people is
+                                // while it travels to here.
+                                self.system(
+                                    Level::Info,
+                                    "If this id or link came to you from them in person or on a call, it is already checked: /verify ok. If it came another way, compare safety numbers with /verify the next time you talk.",
+                                );
                             } else {
                                 self.system(
                                 Level::Warn,
@@ -5294,7 +5407,7 @@ impl App {
         let contact = &mut self.contacts[index];
         contact.user_id = new;
         contact.pin(None); // re-pinned by the lookup below
-        contact.set_verified(false);
+        contact.forget_verification();
         contact.revoked = false;
         contact.sent_seq = 0;
         contact.received = None;
@@ -6710,6 +6823,33 @@ async fn with_progress<T>(
 }
 
 /// The first bytes of a log hash, for telling heads apart by eye.
+/// The `/whois` line on whether, when and how a contact was verified.
+fn verified_line(contact: &silver_client::Contact) -> String {
+    use silver_client::VerifiedHow;
+    if contact.verified {
+        let when = contact
+            .verified_at_ms
+            .map(|at| format!(" on {}", crate::ui::day(at)))
+            .unwrap_or_default();
+        return match contact.verified_how {
+            Some(VerifiedHow::Synced) => {
+                format!("verified: yes{when}, as one of your other devices said")
+            }
+            Some(VerifiedHow::Code) => {
+                format!("verified: yes{when}, by a pairing code read in person or on a call")
+            }
+            _ => format!("verified: yes{when}, by comparing safety numbers"),
+        };
+    }
+    match contact.key_changed_at_ms {
+        Some(changed) => format!(
+            "verified: no, cleared when their encryption key changed on {}; ask them whether they ran /rekey, then /verify ok",
+            crate::ui::day(changed)
+        ),
+        None => "verified: no (/verify shows the safety number to compare)".to_owned(),
+    }
+}
+
 fn short_hash(hash: &[u8; 32]) -> String {
     hash[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -6982,6 +7122,200 @@ mod tests {
             succession: stranger.succeed_to(&Identity::generate(), 4),
         });
         assert_eq!(app.contacts.len(), 1);
+    }
+
+    /// A pairing code that matched: `/pair yes` adds the person under
+    /// the name they suggested and marks them verified by the code once
+    /// their key is in; `/pair no` adds nobody; a stale answer does
+    /// nothing.
+    #[tokio::test]
+    async fn a_matched_pairing_code_adds_the_person_verified_on_yes() {
+        use silver_client::pairing::PairEvent;
+        use silver_protocol::pairing::Offer;
+        let (mut app, _dir) = app();
+        let app_relay = || "ws://relay.test/ws".to_owned();
+        let offer = |who: &Identity, name: &str| {
+            PairEvent::Offer(Box::new(Offer::new(
+                who.user_id(),
+                app_relay(),
+                Some(name.to_owned()),
+            )))
+        };
+        app.relay_url = app_relay();
+
+        let bob = Identity::generate();
+        app.handle_internal(Internal::Pair(offer(&bob, "Bob\u{202e}")));
+        assert!(
+            app.system
+                .iter()
+                .any(|l| l.text.contains("The code matched"))
+        );
+        app.cmd_pair(&["yes"]);
+        assert!(app.pairing.is_none());
+        app.handle_internal(Internal::LookupDone {
+            user_id: bob.user_id(),
+            alias: Some("Bob".into()),
+            result: Ok(Some(bob.key_bundle())),
+            mark: Some(silver_client::VerifiedHow::Code),
+        });
+        let i = app.contact_index(&bob.user_id()).expect("added");
+        assert!(app.contacts[i].verified);
+        assert_eq!(
+            app.contacts[i].verified_how,
+            Some(silver_client::VerifiedHow::Code)
+        );
+        assert!(verified_line(&app.contacts[i]).contains("pairing code"));
+
+        let carol = Identity::generate();
+        app.handle_internal(Internal::Pair(offer(&carol, "Carol")));
+        app.cmd_pair(&["no"]);
+        assert!(app.pairing.is_none());
+        assert!(app.contact_index(&carol.user_id()).is_none());
+        app.cmd_pair(&["yes"]);
+        assert!(app.contact_index(&carol.user_id()).is_none());
+
+        // Offering one's own account back is refused outright.
+        let me = app.account;
+        app.handle_internal(Internal::Pair(PairEvent::Offer(Box::new(Offer::new(
+            me,
+            app_relay(),
+            None,
+        )))));
+        assert!(app.pairing.is_none());
+    }
+
+    /// A key change clears the mark but leaves the safety number as it
+    /// was, so `/verify` then says to ask the person, not to compare the
+    /// same number again; `/whois` says when and how.
+    #[tokio::test]
+    async fn after_a_key_change_verify_says_to_ask_not_to_compare() {
+        let (mut app, _dir) = app();
+        let peer = Identity::generate();
+        let mut contact = Contact::new(peer.user_id());
+        contact.bundle = Some(peer.key_bundle());
+        app.contacts.push(contact);
+        app.threads.entry(peer.user_id()).or_default();
+        app.contacts[0].set_verified(true);
+        assert_eq!(
+            app.contacts[0].verified_how,
+            Some(silver_client::VerifiedHow::Number)
+        );
+        assert!(verified_line(&app.contacts[0]).contains("by comparing safety numbers"));
+
+        app.note_key_change(0, Identity::generate().key_bundle());
+        let contact = &app.contacts[0];
+        assert!(!contact.verified);
+        assert!(contact.key_changed_at_ms.is_some());
+        assert!(
+            contact.verified_at_ms.is_some(),
+            "when it was compared stays"
+        );
+        assert!(verified_line(contact).contains("ask them whether they ran /rekey"));
+        let warning = &app.system.last().unwrap().text;
+        assert!(warning.contains("has not changed"), "{warning}");
+
+        app.select(1);
+        let before = app.system.len();
+        app.cmd_verify(&[]);
+        let said: Vec<&str> = app.system[before..]
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("Ask them, by voice or in person"));
+
+        // Set again, the change is answered and the number is shown again.
+        app.contacts[0].set_verified(true);
+        assert!(app.contacts[0].key_changed_at_ms.is_none());
+        app.select(1);
+        let before = app.system.len();
+        app.cmd_verify(&[]);
+        let rows = |n: &str| {
+            app.system[before..]
+                .iter()
+                .any(|l| l.text.trim_start().starts_with(&format!("{n}.  ")))
+        };
+        assert!(rows("1") && rows("2") && rows("3"));
+
+        // A succession is a new identity: nothing compared before counts.
+        let new = Identity::generate();
+        app.handle_client_event(ClientEvent::PeerSucceeded {
+            succession: peer.succeed_to(&new, 1),
+        });
+        let contact = &app.contacts[0];
+        assert!(contact.verified_at_ms.is_none() && contact.verified_how.is_none());
+    }
+
+    /// The first message to someone not verified says once how to check
+    /// them, and never again.
+    #[tokio::test]
+    async fn the_first_message_to_an_unverified_contact_hints_once() {
+        let (mut app, _dir) = app();
+        let peer = Identity::generate();
+        let mut contact = Contact::new(peer.user_id());
+        contact.bundle = Some(peer.key_bundle());
+        app.contacts.push(contact);
+        app.threads.entry(peer.user_id()).or_default();
+        app.select(1);
+        let hints = |app: &App| {
+            app.system
+                .iter()
+                .filter(|l| l.text.contains("is not verified yet"))
+                .count()
+        };
+        app.send_message("hello".into());
+        assert_eq!(hints(&app), 1);
+        app.send_message("again".into());
+        assert_eq!(hints(&app), 1, "once");
+        assert!(app.store.load_contacts().unwrap()[0].verify_hint_shown);
+    }
+
+    /// `/backup setup` shows the words once, writes a backup that opens
+    /// with them, and keeps the plan; the next one waits for its day.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backup_setup_writes_one_that_opens_with_the_words_shown() {
+        let (mut app, dir) = app();
+        let mut internal = app.internal_rx.take().unwrap();
+        let folder = dir.path().parent().unwrap().join(format!(
+            "backups-{}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        ));
+        let folder_text = folder.to_string_lossy().into_owned();
+        app.cmd_backup(&["setup", &folder_text, "weekly"]);
+        let words = app
+            .system
+            .iter()
+            .find(|l| l.level == Level::Code)
+            .map(|l| l.text.trim().to_owned())
+            .expect("the words are shown");
+        assert_eq!(words.split(' ').count(), 12);
+        // Stretched, then written: two answers from the background.
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(120), internal.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            app.handle_internal(ev);
+        }
+        let config = app.store.load_config().unwrap();
+        let plan = config.backup.as_ref().expect("the plan is kept");
+        assert_eq!(plan.every, silver_client::backup::Every::Week);
+        let written = config.last_backup_path.clone().unwrap();
+        assert!(written.starts_with(&folder));
+        let payload = silver_client::read_backup(&written, &words).unwrap();
+        assert_eq!(
+            Identity::from_secrets(&payload.identity).user_id(),
+            app.account
+        );
+        assert!(
+            !plan.due(config.last_backup_ms, now_ms()),
+            "not again today"
+        );
+        // Off: kept, but nothing is due.
+        app.cmd_backup(&["off"]);
+        let config = app.store.load_config().unwrap();
+        assert!(!config.backup.unwrap().due(None, now_ms()));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[tokio::test]
@@ -7670,6 +8004,7 @@ mod tests {
             user_id: who.user_id(),
             alias: None,
             result: Ok(Some(who.key_bundle())),
+            mark: None,
         };
 
         let carol = Identity::generate();

@@ -174,6 +174,17 @@ struct Args {
     #[arg(long, env = "SILVER_RELAY_MAX_ADDRESS_MIB", default_value_t = Policy::default().address_mailbox_mib)]
     max_address_mib: u64,
 
+    /// Pairings by short code one client address may open or join per
+    /// hour, together; each join is one guess at a code. 0 turns pairing
+    /// off. It needs anonymous submission, so it is off with
+    /// --anonymous-sends-per-minute 0 too.
+    #[arg(long, env = "SILVER_RELAY_PAIRINGS_PER_HOUR", default_value_t = Policy::default().pairings_per_hour)]
+    pairings_per_hour: u32,
+    /// Pairings open at once, at most; each lives ten minutes at most and
+    /// only in memory.
+    #[arg(long, env = "SILVER_RELAY_MAX_PAIRINGS", default_value_t = Policy::default().max_pairings)]
+    max_pairings: u32,
+
     /// Keep no group mailboxes: clients then seal every group message to
     /// every member, and the relay sees who is in each group again.
     #[arg(long, env = "SILVER_RELAY_NO_GROUP_MAILBOX")]
@@ -769,6 +780,8 @@ async fn main() -> anyhow::Result<()> {
         group_mailbox: !args.no_group_mailbox,
         group_mailbox_items: args.max_group_items,
         group_mailbox_mib: args.max_group_mailbox_mib,
+        pairings_per_hour: args.pairings_per_hour,
+        max_pairings: args.max_pairings,
         ..Policy::default()
     };
     if policy.require_bound_auth {
@@ -820,6 +833,14 @@ async fn main() -> anyhow::Result<()> {
         );
     } else {
         info!("group mailboxes are off; group messages go to each member by envelope");
+    }
+    if policy.pairing() {
+        info!(
+            "pairing by short code: {} per address per hour, {} open at most",
+            policy.pairings_per_hour, policy.max_pairings
+        );
+    } else {
+        info!("pairing by short code is off");
     }
     let state = if args.ephemeral {
         info!("running with in-memory state; nothing is persisted");

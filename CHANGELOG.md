@@ -53,23 +53,24 @@ The releases, newest first; each version links to its entry.
 ## Unreleased
 
 Received files show what they are, and pictures are drawn in the chat;
-a JPEG or PNG is sent without its location and camera details.
+a JPEG or PNG is sent without its location and camera details. And
+safer ways to add someone and to get an account back (roadmap item
+68): two people together or on a call add each other, verified, by
+reading a short code; backups run on their own into a folder, under
+twelve recovery words; and a verified mark says when and how it was
+set.
 
-**Upgrading.** Nothing changes on the wire or in the data directory
-except one setting, `previews`, which an older client ignores. A file
-sent by this client is a plain file to any other client; only its
-metadata is gone.
-
-### Added
-
-- File previews (`docs/design/previews.md`): a fetched file from a
-  contact shows its real kind from its first bytes, the size of a
-  picture and the first lines of a text file, with a warning when its
-  name says otherwise (a program named `.jpg`). PNG, JPEG, GIF and WebP
-  pictures are drawn in the chat in coloured half blocks, through the
-  kitty graphics protocol in kitty, WezTerm and Ghostty, or as sixels in
-  foot and mlterm. `/previews auto|blocks|kitty|sixel|text|off` chooses,
-  and is remembered. Requests never get one.
+**Upgrading.** Everything new in the data directory and in a backup is
+an optional field, which an older client ignores: a backup made by
+this version opens in 1.0 and 1.1, which restore what they know of it,
+and a backup under recovery words opens there by typing the words as
+its passphrase. A file sent by this client is a plain file to any other
+client; only its metadata is gone. The relay keeps pairings in memory
+only, so nothing changes on its disk; pairing is on by default and off
+with `--pairings-per-hour 0`, and an older relay simply does not offer
+it, which the client says when asked for a code. Protocol v4 is
+unchanged: pairing is a 1.x feature under `docs/PROTOCOL.md` section
+15.1.
 
 ### Security
 
@@ -82,6 +83,50 @@ metadata is gone.
   after the end from a JPEG, and text chunks and `eXIf` from a PNG,
   keeping only the orientation; `/send --original` sends the file as it
   is. Other kinds are sent unchanged.
+
+### Added
+
+- File previews (`docs/design/previews.md`): a fetched file from a
+  contact shows its real kind from its first bytes, the size of a
+  picture and the first lines of a text file, with a warning when its
+  name says otherwise (a program named `.jpg`). PNG, JPEG, GIF and WebP
+  pictures are drawn in the chat in coloured half blocks, through the
+  kitty graphics protocol in kitty, WezTerm and Ghostty, or as sixels in
+  foot and mlterm. `/previews auto|blocks|kitty|sixel|text|off` chooses,
+  and is remembered. Requests never get one.
+- Pairing by short code (`docs/PROTOCOL.md` section 7.7,
+  `docs/design/pairing.md`): `/invite code` shows a code such as
+  `417-maple-walnut`, `/add code` takes it, and the two clients run
+  CPace (draft-irtf-cfrg-cpace, ristretto255) through the relay, which
+  sees neither the words nor either key. A wrong code fails on both
+  sides and burns the code. Once the codes match, `/pair yes` adds the
+  other marked verified, `/pair add` without the mark, `/pair no`
+  nobody. New relay feature `pairing` with the frames `pair_open`,
+  `pair_join`, `pair_msg`, `pair_opened` and `pair_data`, relay
+  settings `--pairings-per-hour` and `--max-pairings`, metrics for them,
+  a test vector, a fuzz target and three relay attack tests.
+- Automatic backups (`docs/design/onboarding.md` section 3): `/backup
+  setup <folder> [daily|weekly]` shows twelve recovery words once and
+  then writes a backup into the folder on its own, keeping the newest
+  three; `/backup now|daily|weekly|off`, `/backup history on|off` and
+  `/backup forget` change the plan, and a person with no backup in
+  thirty days is reminded. `--export-backup --recovery-words` writes one
+  under fresh words.
+- A backup also holds the block list, the declined requests, the
+  settings and the groups with their admins. A restore lists the groups
+  and who to ask to add you back.
+- The first start offers to restore from a backup, with its words or
+  its passphrase.
+
+### Changed
+
+- A verified mark records when and how it was set (compared, synced
+  from another device, or a pairing code), shown by `/whois`. After a
+  key change, the notice and `/verify` say the number has not changed
+  and to ask the contact whether they ran `/rekey`, instead of sending
+  the person to compare it again; `/rekey` says to tell contacts.
+- `/add`, the first message to an unverified contact and `/verify` say
+  in a line what a check is worth and how to make it.
 
 ## 1.1.0 - 2026-12-10
 

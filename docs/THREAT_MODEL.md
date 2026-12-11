@@ -126,6 +126,13 @@ Can:
   the two are in contact, sees bursts and long messages stand out, sees
   files, and sees each client connect and disconnect; nothing covers
   contacts who did not turn it on or are not around.
+- See two connections that never log in meet at a pairing nameplate
+  (protocol section 7.7), with their network addresses and timing, and
+  so guess that whoever is behind them are about to become contacts. It
+  sees the nameplate but never the code's words; the exchange is a PAKE,
+  so nothing it records lets it test guesses offline, and it gets one
+  live guess per pairing, as anyone does (*Stranger who knows your id*).
+  Nothing of a pairing is stored or logged.
 - Withhold, delay or reorder deliveries; drop mailboxes; refuse service.
   The administration that makes this a command rather than a database
   edit (evict an identity, ban an address or an identity, change the
@@ -380,6 +387,13 @@ Can:
   disk, not memory: a connection is handed at most sixteen envelopes at a
   time and the rest as it acknowledges them, and a connection that stops
   reading is closed after thirty seconds rather than left with a queue.
+- Join a pairing whose nameplate they see or guess (nameplates are small
+  numbers), with one guess at its two words: one chance in 4,194,304,
+  and the join spends the nameplate whether it was right or not, so the
+  people pairing see it fail and make a new code. An address gets 30
+  opens and joins an hour, and the relay holds 1000 nameplates at most,
+  so holding many open keeps others from pairing for a while; it never
+  touches messaging.
 
 Cannot:
 
@@ -753,10 +767,22 @@ memory of a running, unlocked client):
   thief's hands is a denial of service, since they can publish it and kill
   your identity, which you recover from by starting a new one; it is no
   worse than the loss of the keys it sits beside.
-- A backup file (`--export-backup`) is encrypted under its own passphrase
-  and holds the identity keys, the revocation certificate, contacts and
-  the device list (not sessions or prekeys), so it deserves the same care
-  as the data directory.
+- A backup file (`/backup`, `--export-backup`) is encrypted under its
+  own secret and holds the identity keys, the revocation certificate,
+  contacts, the device list, the block list, the settings and the list
+  of groups (not sessions, prekeys or group secrets), so it deserves the
+  same care as the data directory. Under recovery words (132 bits) a
+  stolen copy cannot be opened by guessing; under a passphrase of one's
+  own, it is as strong as the passphrase against Argon2id at 64 MiB.
+  Automatic backups go to a folder the user chose, which may be synced
+  to a cloud provider: the provider then holds a copy, useless without
+  the words. The key the words stretch to is kept in the configuration,
+  under the data key, so whoever can read the data directory can write a
+  backup they can open; they already hold what it would contain.
+- A restored backup running beside the installation it came from splits
+  the identity's mail between them; the restore says to stop the old
+  one. Groups are not rejoined from a backup: the restore lists them
+  with the admins to ask, since a stale leaf key cannot rejoin.
 
 Which device matters (protocol section 14):
 
@@ -1113,11 +1139,21 @@ until every peer is on v4, and group messages are signed by design.
    metadata, never for content.
 2. **Whether an id belongs to who they think.** Adding a contact by id
    trusts the channel the id arrived over. Safety numbers (`/verify`) let
-   two people confirm it by voice or in person.
+   two people confirm it by voice or in person. A pairing code
+   (`/invite code`, `/add code`) read in person or on a call confirms it
+   the same way, and the client asks how the code travelled before it
+   marks the contact verified: a code sent by text, mail or another app
+   is only as good as that channel, and so is the contact it adds.
+   Whoever overhears a code and joins first is the one added; the person
+   it was meant for is then told the code was used, and the id shown
+   before adding is the check.
 3. **Whether to keep a key that changed.** A new Diffie–Hellman key signed
    by the same identity is a rekey, a reinstall or a stolen identity key.
-   The client says so, drops the sessions, and leaves the decision to the
-   user.
+   The client says so, drops the sessions, clears the verified mark, and
+   leaves the decision to the user. The safety number is made from the
+   identity keys only, so it does not change with a rekey and comparing
+   it again proves nothing; the client says to ask the person, over
+   another channel, whether they replaced the key.
 4. **Whether to set a passphrase.** Without one, the data is as safe as
    the operating system's key store and login; with one, as safe as the
    passphrase.

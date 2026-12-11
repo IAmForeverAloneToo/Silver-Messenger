@@ -70,8 +70,12 @@ observer and the others can and cannot do.
 
 Your id is your public key, 44 characters long. If you got a person's id
 from them by another way (in person, over a call, a QR code from their
-screen), you have already checked it. `/verify` shows a safety number
-you can compare aloud with them; `/verify ok` marks the contact checked.
+screen), you have already checked it. Together or on a call, the
+easiest way is a pairing code: `/invite code` shows something like
+`417-maple-walnut`, they type `/add code 417-maple-walnut`, and `/pair
+yes` adds them already checked. Otherwise `/verify` shows a safety
+number you can compare aloud with them; `/verify ok` marks the contact
+checked, and `/whois` says when and how you did.
 The relay keeps a public log of every key it has handed out, and clients
 check it against each other, so a relay that gave two people different
 keys for the same id would be caught.
@@ -96,8 +100,12 @@ every finding; `SECURITY.md` says where.
 key that starts conversations, and keeps your identity: your safety
 number does not change, contacts stay contacts, nothing needs a
 restart. Each contact sees a **KEY CHANGE** notice for you the next time
-you talk and their verified mark for you clears, so tell them, and
-`/verify` again when you can. What the old key was worth afterwards is
+you talk and their verified mark for you clears, so tell them it was
+you. Comparing the safety number again would prove nothing, since it
+has not changed: their client tells them to ask you, and to `/verify
+ok` once you have said so.
+
+What the old key was worth afterwards is
 bounded: it still opens what was sealed to it, but it can no longer
 start a conversation as you with anybody on a current client, because
 their client checks a key it has not seen against the one the relay
@@ -171,10 +179,16 @@ Your own history lives in your data directory, not on the relay.
 
 ## How do I back up, and how do I move to a new computer?
 
-`silver --export-backup <file>` writes your identity and contacts under
-a passphrase of its own, and with `--with-history` the history with each
-contact as well (not groups', which a backup does not hold);
-`silver --import-backup <file>` restores them.
+`/backup setup <folder>` shows twelve recovery words once (write them
+down) and from then on writes a backup into that folder on its own,
+daily or weekly, keeping the newest three. A backup holds your
+identity, contacts, block list, settings and the list of your groups
+(not their messages: after a restore you ask a group's admin to add you
+again, and the restore says whom). The first start offers "Restore from
+a backup", which asks for the words. `silver --export-backup <file>`
+writes one by hand, under a passphrase or `--recovery-words`, with
+`--with-history` the history with each contact as well; `silver
+--import-backup <file>` restores one.
 `silver --export-history <dir>` writes every conversation as text or
 JSON. To move for good, copy the whole data directory (it is encrypted
 at rest) or link the new computer as a device and remove the old one.

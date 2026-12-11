@@ -68,6 +68,9 @@ bs58 = "0.5"
 # pin that nothing on the wire or on disk moved with it)
 ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
+# ristretto255 for CPace, the pairing PAKE (silver-protocol/src/pairing.rs);
+# the version ed25519-dalek and x25519-dalek already bring.
+curve25519-dalek = { version = "5", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 chacha20poly1305 = "0.11"
 hkdf = "0.13"
 hmac = "0.13"

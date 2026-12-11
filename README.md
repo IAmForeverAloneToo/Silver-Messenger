@@ -184,21 +184,30 @@ cargo run --release --bin silver -- --relay ws://relay.example.org:7777/ws
 
 The first start at a terminal walks through setting up, full screen (or
 one question per line with `--reader`), before anything is written: the
-colours and marks; a new identity, or this computer linked to one you
-already use; the relay and a proxy such as Tor, and the relay's key pin
-if its operator published one; what protects your data at rest (a
-security key, a passphrase, this computer's key store, or nothing); read
-receipts, cover traffic and the idle lock; notifications; and a first
-backup. Ctrl-C there leaves the directory as it was, and the next start
-asks again. Everything it sets can be changed later with the options
-below. A start driven by a script (`SILVER_PASSPHRASE` set, or stdin not
-a terminal) skips it.
+colours and marks; a new identity, this computer linked to one you
+already use, or an identity restored from a backup; the relay and a
+proxy such as Tor, and the relay's key pin if its operator published
+one; what protects your data at rest (a security key, a passphrase,
+this computer's key store, or nothing); read receipts, cover traffic
+and the idle lock; notifications; and backups, kept in a folder of your
+choice under recovery words, or one file now. Ctrl-C there leaves the
+directory as it was, and the next start asks again. Everything it sets
+can be changed later with the options below. A start driven by a script
+(`SILVER_PASSPHRASE` set, or stdin not a terminal) skips it.
 
 The client then shows your **user id** in the System pane. Share it with the person you want to talk to (any channel
 works; the id *is* your public key, so comparing it out of band is the same as
 verifying a fingerprint). `/invite` shows it as a link
 (`silver://add/<id>?relay=…`) and as a QR code that a phone can scan, so
-nobody has to type 44 characters. Then:
+nobody has to type 44 characters.
+
+Sitting together or on a call, it is shorter still: `/invite code` shows a code such as `417-maple-walnut`,
+the other person types `/add code 417-maple-walnut`, and once the codes
+match each of you is asked how the code travelled. `/pair yes` (read in
+person or on a call) adds the other marked verified, `/pair add` adds
+them without the mark, `/pair no` adds nobody. The code works once, for
+ten minutes, and the relay never sees the words (needs a relay on
+1.2.0). Otherwise:
 
 ```text
 /add <their-user-id or link> alice   # fetches their key from the relay and opens a chat
@@ -256,12 +265,17 @@ message dressed up to look like a saved file elsewhere opens nothing.
 | ------------------------------- | ------------------------------------------------------------ |
 | `/add <user-id or link> [alias]` | Add a contact by id or invite link                           |
 | `/invite [copy]`                | Show your invite link and a QR code of it; `copy` puts it on the clipboard |
+| `/invite code [your name]` / `/add code <code> [your name]` | Show a short pairing code to read to someone, or type theirs; the name, if given, is suggested to them |
+| `/pair yes\|add\|no\|cancel` | After a code matched: add them verified (it went in person or on a call), add them unmarked, add nobody, or stop |
 | `/copy [id [who]\|link]` | Copy the last message here, your id or a contact's (by alias or id), or your invite link |
 | `/whois [who]` | Show a person's id, alias, verification and how messages with them are protected: the open chat's, or by alias or id |
 | `/alias <name>`                 | Name the selected contact or group                           |
 | `/remove`                       | Forget the selected contact (history file stays on disk)     |
-| `/verify`                       | Show the safety number to compare with the selected contact  |
-| `/verify ok` / `/verify no`     | Mark the selected contact as verified, or clear the mark     |
+| `/verify`                       | Show the safety number to compare with the selected contact; after their key changed, what to ask them instead |
+| `/verify ok` / `/verify no`     | Mark the selected contact as verified, or clear the mark; `/whois` says when and how a contact was verified |
+| `/backup`                       | When the last backup was made, and the plan                  |
+| `/backup setup <folder> [daily\|weekly]` | Show twelve recovery words once, then back up into the folder on its own, keeping the newest three |
+| `/backup now\|daily\|weekly\|off`, `/backup history on\|off`, `/backup forget` | Write one now, change how often, with or without history, or drop the plan |
 | `/refresh`                      | Fetch the selected contact's key again and report any change |
 | `/session`                      | Show how messages with the selected contact are protected    |
 | `/send [--original] <path>`     | Send a file (also `/file`, `/attach`); a JPEG or PNG loses its location and camera details unless `--original` |
@@ -394,8 +408,8 @@ silver --remove-security-key <NAME>  take off a key that was lost, stolen or ret
 silver --reset-rollback-protection  start the record of what the directory last wrote again, when it is damaged and the client refuses to read; gives up telling whether a file was replaced with an older copy before now
 SILVER_PASSPHRASE=…        supplies the passphrase non-interactively (scripts, tests); used once, then forgotten, so /lock asks for it again
 silver --keep-passphrase   keep SILVER_PASSPHRASE in memory so /lock and the idle lock re-open without asking; for runs nobody is sitting at (env SILVER_KEEP_PASSPHRASE)
-silver --export-backup <F> write an encrypted backup of identity and contacts to F (asks for a passphrase for it); add --with-history for the history with every contact too
-silver --import-backup <F> restore identity, contacts and any history from F; add --force to replace an existing identity
+silver --export-backup <F> write an encrypted backup of identity, contacts, block list, settings and groups to F (asks for a passphrase for it); add --with-history for the history with every contact too, --recovery-words to seal it under twelve fresh words printed once instead
+silver --import-backup <F> restore from F, with its passphrase or recovery words; add --force to replace an existing identity
 SILVER_BACKUP_PASSPHRASE=… supplies the backup passphrase non-interactively
 silver --export-history <D> write every conversation to D (outside the data directory), a text file each, or JSON lines with --format json; deleted and expired messages are not there, nothing is overwritten
 silver --submit-authenticated  send on the authenticated connection instead of the relay's anonymous one (env SILVER_SUBMIT_AUTHENTICATED)
@@ -543,9 +557,12 @@ against, and what it does not, is in
   touch; each file is bound to its name and a generation, so an
   older copy put back into a live directory is refused. `/lock` and the
   idle lock take the keys out of memory.
-* **Backups.** `--export-backup` writes the identity, the revocation
-  certificate and the contacts under a passphrase of their own;
-  `--import-backup` restores them onto a fresh installation.
+* **Backups.** `/backup setup` writes the identity, the revocation
+  certificate, the contacts, the block list, the settings and the list
+  of groups into a folder of your choice, daily or weekly, under twelve
+  recovery words shown once (132 bits, so a copy in a synced folder is
+  useless without them). The first start offers to restore one, and
+  `--export-backup` and `--import-backup` do the same by hand.
 * **Cover traffic**, opt-in and mutual (`/cover on`), sends meaningless
   messages between two contacts at random moments while both are
   around, so the relay cannot tell when they really talk.

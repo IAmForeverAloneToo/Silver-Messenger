@@ -84,14 +84,20 @@ pub const COMMANDS: &[CommandInfo] = &[
     cmd(
         "add",
         &[],
-        "<id or link> [alias]",
-        "add a contact by id or invite link (looks up their key on the relay)",
+        "<id or link> [alias] | code <code> [your name]",
+        "add a contact by id or invite link (looks up their key on the relay); /add code takes the pairing code someone shows you",
     ),
     cmd(
         "invite",
         &["link", "qr"],
-        "[copy]",
-        "show your invite link and a QR code of it; /invite copy puts it on the clipboard",
+        "[copy|code [your name]]",
+        "show your invite link and a QR code of it; /invite copy puts it on the clipboard; /invite code shows a short code to read to someone",
+    ),
+    cmd(
+        "pair",
+        &["pairing"],
+        "[yes|add|no|cancel]",
+        "answer a pairing code that matched: yes adds them verified (the code was read in person or on a call), add without the mark, no adds nobody",
     ),
     cmd(
         "copy",
@@ -142,6 +148,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         &[],
         "[ok|no]",
         "show the safety number to compare with the selected contact; ok marks them verified, no clears it",
+    ),
+    cmd(
+        "backup",
+        &["backups"],
+        "[setup <folder>|now|daily|weekly|off|history on|off|forget]",
+        "when the last backup was made; setup draws twelve recovery words and from then on writes a backup into the folder on its own",
     ),
     cmd(
         "refresh",

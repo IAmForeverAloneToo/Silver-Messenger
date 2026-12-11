@@ -77,6 +77,11 @@ pub mod feature {
     /// (`docs/PROTOCOL.md` section 13.11). Without it, clients seal every
     /// group message to every member, as before.
     pub const GROUP_MAILBOX: &str = "group_mailbox";
+    /// The relay hands out nameplates for pairing by short code and
+    /// passes the exchange between the two sides (`PairOpen`, `PairJoin`,
+    /// `PairMsg`; `docs/PROTOCOL.md` section 7.7), in memory only. Without
+    /// it, clients add people by id or invite link.
+    pub const PAIRING: &str = "pairing";
 }
 
 /// Most items one `GroupItems` frame carries, and most bytes of item data;
@@ -316,6 +321,25 @@ pub enum ClientFrame {
         #[serde(with = "b64_array")]
         sig: [u8; 64],
     },
+    /// Ask for a nameplate to pair by short code (section 7.7), answered
+    /// with `PairOpened`. Only as the first frame of a connection that
+    /// never authenticates, on relays advertising [`feature::PAIRING`];
+    /// the connection then carries this pairing and nothing else.
+    PairOpen,
+    /// Join the pairing at `nameplate`, answered with `PairOpened`. The
+    /// first join takes the nameplate; any later one is refused with
+    /// `exists`. First frame only, as for `PairOpen`.
+    PairJoin {
+        nameplate: u32,
+    },
+    /// A message for the other side of this connection's pairing, at most
+    /// [`crate::pairing::MAX_PAIR_MESSAGE_BYTES`] and
+    /// [`crate::pairing::MAX_PAIR_MESSAGES`] of them per side; the relay
+    /// passes it on as `PairData` and reads nothing in it.
+    PairMsg {
+        #[serde(with = "b64")]
+        data: Vec<u8>,
+    },
     Ping,
 }
 
@@ -539,6 +563,19 @@ pub enum ServerFrame {
         epoch: u64,
         code: ErrorCode,
         message: String,
+    },
+    /// Answers `PairOpen` with the nameplate handed out, and `PairJoin`
+    /// once the join took: the nameplate and the session id both sides
+    /// bind into the exchange.
+    PairOpened {
+        nameplate: u32,
+        #[serde(with = "b64_array")]
+        session: [u8; crate::pairing::SESSION_BYTES],
+    },
+    /// A `PairMsg` from the other side of the pairing, as it was sent.
+    PairData {
+        #[serde(with = "b64")]
+        data: Vec<u8>,
     },
     Pong,
     Error {

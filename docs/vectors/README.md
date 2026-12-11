@@ -46,6 +46,7 @@ operation:
 | `seal` (an envelope) | ephemeral X25519 secret (32), nonce (24), the 16 bytes of the envelope id (a version-4 UUID) |
 | `initiate` (a handshake) | ephemeral X25519 secret (32); on a post-quantum bundle the ML-KEM encapsulation randomness `m` (32); on the post-quantum ratchet the seed `d ‖ z` of the first ML-KEM ratchet key (64); the first ratchet X25519 secret (32) |
 | a new mailbox address | the Ed25519 secret seed of the throwaway key pair whose public key is the address (32) |
+| a pairing (7.7) | each side's scalar: 32 bytes with every bit above the 252nd cleared, read little-endian; the vector gives the scalars themselves |
 | a ratchet step (receiving a message that starts a new chain) | the fresh X25519 secret (32); on the post-quantum ratchet the seed of the new ML-KEM ratchet key (64), then, if the peer sent a ratchet key to encapsulate to, the encapsulation randomness `m` (32) |
 
 X25519 secrets are used as drawn (clamping happens inside the scalar
@@ -70,6 +71,7 @@ ML-KEM interface reproduces the ciphertexts exactly.
 | `blob.json` | file chunk nonces, associated data and ciphertexts |
 | `device.json` | linking a device (section 14): the link key from the link's secret, a provisioning message sealed under it, and a device certificate as the bytes a group leaf carries |
 | `address.json` | private mailbox addresses (sections 4.8 and 7.6): a fetch key from an address seed, a new address from a fixed seed, the subscribe and delete proofs with the bytes they sign and the frames that carry them, an envelope sealed to an address (signed and deniable), and the address body |
+| `pairing.json` | pairing by short code (section 7.7): CPace on ristretto255 with SHA-512 from fixed scalars, with the channel identifier, the generator string and every value after it, the four keys derived from the agreed key, both confirmations, and both offers as JSON, signed and sealed |
 
 ## Changing them
 

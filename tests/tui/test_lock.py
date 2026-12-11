@@ -35,8 +35,10 @@ def main():
     # are protected, and /lock has nothing to lock behind.
     b = Term(b_dir, relay.url)
     assert b.wait(G.connected + " connected"), "bob connects"
-    protected = b.has("encrypted with a key kept in this computer's key store")
-    plain = b.has("stored unencrypted")
+    # The getting-started lines that follow can scroll it out of view, so
+    # what was drawn counts, not only what is on the screen now.
+    protected = b"encrypted with a key kept in this computer's key store" in b.raw
+    plain = b"stored unencrypted" in b.raw
     assert protected or plain, "the System pane says how the files are kept"
     b.type("/lock\r")
     assert b.wait("Locking needs a passphrase"), "no lock without a passphrase"

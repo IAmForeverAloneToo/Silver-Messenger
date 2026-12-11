@@ -24,7 +24,7 @@ def main():
     # that PgDn brings the rest into view, page by page, down to the keys.
     assert not a.has("/send [--original] <path>"), "the first page ends before /send"
     pages = 0
-    while not a.has("/send [--original] <path>") and pages < 8:
+    while not a.has("/send [--original] <path>") and pages < 12:
         a.key(PGDN)
         pages += 1
     assert a.has("/send [--original] <path>") and pages >= 1, "PgDn scrolls"

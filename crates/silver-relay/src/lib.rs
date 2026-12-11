@@ -21,6 +21,7 @@ pub mod acme;
 pub mod admin;
 pub mod backup;
 pub mod metrics;
+mod pairing;
 pub mod store;
 pub mod tls;
 
@@ -342,6 +343,15 @@ pub struct Policy {
     pub group_mailbox_mib: u64,
     /// Group mailboxes one connection may read at once.
     pub group_reads_per_connection: u32,
+    /// Pairings one client address may open or join per hour, together
+    /// (`docs/PROTOCOL.md` section 7.7). Each join is one guess at a
+    /// code, so this is also how many guesses an address gets. Zero turns
+    /// pairing off: the relay stops advertising it and refuses its
+    /// frames.
+    pub pairings_per_hour: u32,
+    /// Nameplates open at once, at most; past it `PairOpen` is refused
+    /// with `storage_full`.
+    pub max_pairings: u32,
 }
 
 impl Default for Policy {
@@ -376,6 +386,8 @@ impl Default for Policy {
             group_mailbox_items: 10_000,
             group_mailbox_mib: 64,
             group_reads_per_connection: 1024,
+            pairings_per_hour: 30,
+            max_pairings: 1000,
         }
     }
 }
@@ -385,6 +397,12 @@ impl Policy {
     /// anonymous connection, so not without it.
     pub fn addresses(&self) -> bool {
         self.anonymous_sends_per_minute > 0 && self.address_creations_per_hour > 0
+    }
+
+    /// Whether the relay pairs by short code: it happens on a connection
+    /// that never authenticates, so not without those.
+    pub fn pairing(&self) -> bool {
+        self.anonymous_sends_per_minute > 0 && self.pairings_per_hour > 0 && self.max_pairings > 0
     }
 
     /// The quota of one address's mailbox, with the relay's total.
@@ -673,6 +691,8 @@ struct AddressState {
     /// Mailbox addresses created (section 7.6), on their own budget: one
     /// person makes one per contact device.
     address_creations: Bucket,
+    /// Pairings opened and joined (section 7.7).
+    pairings: Bucket,
     blob_bytes: Bucket,
     last_seen: Instant,
     /// Budgets handed back by connections that ended, for the next ones
@@ -686,6 +706,7 @@ impl AddressState {
             connections: 0,
             registrations: Bucket::per_hour(f64::from(policy.registrations_per_hour)),
             address_creations: Bucket::per_hour(f64::from(policy.address_creations_per_hour)),
+            pairings: Bucket::per_hour(f64::from(policy.pairings_per_hour)),
             blob_bytes: Bucket::per_hour(
                 f64::from(policy.blob_mib_per_address_per_hour) * 1024.0 * 1024.0,
             ),
@@ -708,6 +729,9 @@ struct Counters {
     refused_mailbox_addresses: AtomicU64,
     group_posts: AtomicU64,
     refused_group_posts: AtomicU64,
+    pairings_opened: AtomicU64,
+    pairings_joined: AtomicU64,
+    refused_pairings: AtomicU64,
 }
 
 /// A copy of the counters plus what is open right now.
@@ -737,6 +761,17 @@ pub struct CounterSnapshot {
     pub group_posts: u64,
     #[serde(default)]
     pub refused_group_posts: u64,
+    /// Nameplates handed out, joins that took one, and opens or joins
+    /// refused (a rate, the cap, an unknown or a used nameplate).
+    #[serde(default)]
+    pub pairings_opened: u64,
+    #[serde(default)]
+    pub pairings_joined: u64,
+    #[serde(default)]
+    pub refused_pairings: u64,
+    /// Nameplates open right now.
+    #[serde(default)]
+    pub open_pairings: usize,
 }
 
 /// What one sweep of the expiry loop deleted.
@@ -804,6 +839,8 @@ pub struct RelayState {
     invite: RwLock<Option<String>>,
     /// Salt for the pseudonyms in the log; new every run.
     log_salt: [u8; 16],
+    /// Pairings by short code in progress (section 7.7); in memory only.
+    pairings: Mutex<pairing::Pairings>,
 }
 
 /// A logged-in connection, as the rest of the relay sees it.
@@ -1016,6 +1053,7 @@ impl RelayState {
                 OsRng.fill_bytes(&mut salt);
                 salt
             },
+            pairings: Mutex::new(pairing::Pairings::default()),
         })
     }
 
@@ -1046,6 +1084,20 @@ impl RelayState {
     #[doc(hidden)]
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    fn pairings(&self) -> std::sync::MutexGuard<'_, pairing::Pairings> {
+        self.pairings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `addr` may open or join one more pairing this hour.
+    fn pairing_allowed(&self, addr: IpAddr) -> bool {
+        let mut addresses = self.addresses();
+        let entry = addresses
+            .entry(limit_key(addr))
+            .or_insert_with(|| AddressState::new(&self.policy));
+        entry.last_seen = Instant::now();
+        entry.pairings.try_take()
     }
 
     fn addresses(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, AddressState>> {
@@ -1228,6 +1280,10 @@ impl RelayState {
                 .load(Ordering::Relaxed),
             group_posts: self.counters.group_posts.load(Ordering::Relaxed),
             refused_group_posts: self.counters.refused_group_posts.load(Ordering::Relaxed),
+            pairings_opened: self.counters.pairings_opened.load(Ordering::Relaxed),
+            pairings_joined: self.counters.pairings_joined.load(Ordering::Relaxed),
+            refused_pairings: self.counters.refused_pairings.load(Ordering::Relaxed),
+            open_pairings: self.pairings().open(),
         }
     }
 
@@ -1484,6 +1540,9 @@ impl RelayState {
         }
         if self.policy.group_mailbox {
             features.push(feature::GROUP_MAILBOX.to_owned());
+        }
+        if self.policy.pairing() {
+            features.push(feature::PAIRING.to_owned());
         }
         features
     }
@@ -3825,6 +3884,14 @@ async fn handle_socket(
             anonymous_session(sink, stream, &state, frame, addr, nonce, our_host).await;
             return;
         }
+        // A pairing has a connection to itself, which says nothing of who
+        // is on it (section 7.7).
+        Ok(Some(Ok(frame @ (ClientFrame::PairOpen | ClientFrame::PairJoin { .. }))))
+            if state.policy.pairing() =>
+        {
+            pairing::session(sink, stream, &state, frame, addr).await;
+            return;
+        }
         Ok(Some(Ok(_))) => {
             let _ = send(
                 &mut sink,
@@ -4359,6 +4426,12 @@ fn handle_frame(state: &RelayState, me: &UserId, frame: ClientFrame, conn: &mut 
         } => {
             let reader = conn.group_reader.clone();
             state.group_fetch(&reader, group, epoch, cap, since, &mut conn.group_fetches)
+        }
+        ClientFrame::PairOpen | ClientFrame::PairJoin { .. } | ClientFrame::PairMsg { .. } => {
+            vec![ServerFrame::error(
+                ErrorCode::Malformed,
+                "pairing happens on a connection of its own that never logs in",
+            )]
         }
         ClientFrame::Ping => vec![ServerFrame::Pong],
     };

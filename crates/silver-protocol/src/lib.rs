@@ -65,6 +65,7 @@ mod error;
 pub mod group;
 pub mod identity;
 pub mod lifecycle;
+pub mod pairing;
 pub mod pq;
 pub mod prekey;
 pub mod rng;
@@ -72,6 +73,7 @@ pub mod session;
 pub mod transparency;
 pub mod verify;
 pub mod wire;
+pub mod words;
 
 pub use blob::BlobKey;
 pub use bundle::KeyBundle;

@@ -1064,6 +1064,18 @@ pub fn encrypt_with_passphrase(
     Ok(seal(&key, aad, plaintext))
 }
 
+/// The key a passphrase stretches to under `kdf`, for sealing under it
+/// again without the passphrase (automatic backups keep it this way).
+pub fn derive_key(kdf: &Kdf, passphrase: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    derive(kdf, passphrase)
+}
+
+/// [`encrypt_with_passphrase`] with the key already stretched: what it
+/// writes opens with the passphrase and the same `kdf`.
+pub fn encrypt_with_key(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    seal(key, aad, plaintext)
+}
+
 /// Inverse of [`encrypt_with_passphrase`].
 pub fn decrypt_with_passphrase(
     passphrase: &str,

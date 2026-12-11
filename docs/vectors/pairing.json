@@ -1,0 +1,95 @@
+{
+  "description": "Pairing by short code (section 7.7): CPace on ristretto255 with SHA-512 (draft-irtf-cfrg-cpace-21) with the code as the password, every intermediate value, the keys derived from the agreed key, both confirmations, and both offers signed and sealed.",
+  "cases": [
+    {
+      "name": "pairing",
+      "inputs": {
+        "code": "417-maple-walnut",
+        "session": "FbJ1V/JH9AFe9FpmDmnlNw==",
+        "host": "relay.example",
+        "opener_scalar": "vPZ6m2thRUjvFYkm0fXIezkIvOK3QJKG7sUzMumC2Qg=",
+        "joiner_scalar": "fJ5pr7puovlnK2ngVcSSnT77jtztz3esR9HnSlHqBQ4=",
+        "opener": {
+          "signing_seed": "BIsT39RgarB5ig+jiTdH7qqhm1324Tazmk4MXGbcZGo=",
+          "dh_secret": "ivF7/NVZVxgo68ET180l9VuoxGhe1O9WctzPHYea7uE="
+        },
+        "joiner": {
+          "signing_seed": "SVcuyb98jLsfLrds24qkphgcKqgasRtjjMa6R1ER84c=",
+          "dh_secret": "9VJKXsZLeSVCDYZmqEF7xXFEfzmjbsduJ0fhs+E/I0c="
+        },
+        "relay": "wss://relay.example",
+        "opener_name": "Alice"
+      },
+      "outputs": {
+        "channel_id": "G3NpbHZlci1tZXNzZW5nZXIvdjEvcGFpcmluZwZvcGVuZXIGam9pbmVyDXJlbGF5LmV4YW1wbGU=",
+        "generator_string": "EUNQYWNlUmlzdHJldHRvMjU1EDQxNy1tYXBsZS13YWxudXRcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4G3NpbHZlci1tZXNzZW5nZXIvdjEvcGFpcmluZwZvcGVuZXIGam9pbmVyDXJlbGF5LmV4YW1wbGUQFbJ1V/JH9AFe9FpmDmnlNw==",
+        "generator": "+mh2IfElNxlm1b+OhfdnzI6RD7kv9RWqkRr0J84fb1I=",
+        "ya": "UB8cDcOWIUQC0jft9k9ido4gukBjDQrjnwr7fuwIGmE=",
+        "yb": "xAUxXHa8ETFf3yBbRF8yhUKIeLBuWVURH9D1iH2YJXU=",
+        "ya_message": "AVAfHA3DliFEAtI37fZPYnaOILpAYw0K458K+37sCBph",
+        "k": "Mt4XKS0qG01X4154/LvfgN04R5KmuP2pZDbquGQWdUA=",
+        "transcript": "IFAfHA3DliFEAtI37fZPYnaOILpAYw0K458K+37sCBphBm9wZW5lciDEBTFcdrwRMV/fIFtEXzKFQoh4sG5ZVREf0PWIfZgldQZqb2luZXI=",
+        "isk": "uqnvN8q/F6FnnctAJWu0RrtvajBOFhhJFrCTYfreAlY8BsgHRQXFuEiNenBr96QDWfQhExFFZBUJqZzYy0L9Jw==",
+        "sid_output": "dtICPawXmX6M2hBQs2qqhY58crwqNzO+dcwbv8E/C3UiqPN4OkhDUs7tHrkMk07baPIjFyZ3ErdXahjqpHrb3g==",
+        "keys_info": "silver-messenger/v1/pairing-keys",
+        "opener_confirm_key": "ImU2WaPl9J7nx3aobL/0ZsxfUyTnlxSTdSLgEeBL0p0=",
+        "joiner_confirm_key": "BXKsCnj48KKai/5Z8F07j8gGamlco08zjAcIt0+qV0g=",
+        "opener_seal_key": "Nt+S50zklib7dwyLfqz5ZSl87yPOjZJlXEEdXWPru7I=",
+        "joiner_seal_key": "fwXeYqeFJBidCowoSOC0/mMezpasTHgPnyt+uD+fCvo=",
+        "opener_confirmation": "l7p+XOXLrhf2aL/slaNdUpSc+S7aiFT9ByK+MD7R51U=",
+        "joiner_confirmation": "HYNP0FqE9m49Xwl2H3LVZ4RKKJyw7xbmwHSLBytWZ7E=",
+        "offer_domain": "silver-messenger/v1/pairing-offer",
+        "opener_offer_signed": "dtICPawXmX6M2hBQs2qqhY58crwqNzO+dcwbv8E/C3UiqPN4OkhDUs7tHrkMk07baPIjFyZ3ErdXahjqpHrb3gCZ6HqNUheWxZup7OzbLmpvOh7YDqCIvhBKs08mDq1EAxN3c3M6Ly9yZWxheS5leGFtcGxlBUFsaWNlAA==",
+        "opener_offer": "{\"account\":\"BMnz2CXfYkwNGcm7fYd6cXv8GLkE2WZbdjwtvCnPhv3U\",\"relay\":\"wss://relay.example\",\"name\":\"Alice\",\"signature\":\"QWxbKN5U4nSDMHC+dnzIvcPleBaJbOPrcay57QStny3JvF+sQgmyW660FSqj+17Q6aeQRC33szwgAXrWGP16DQ==\"}",
+        "opener_offer_sealed": "+03Ao6ZDnaGcAU6Fiylz7D3axWy1dYZ9e+jA3Piyutbi1nUHh4aENRAUFpBC5QaJGtpkQ4tsENRMorFfeclI/F+JAhEBqGdvFa28SQLpNbNIF3F/lStNl6zxBDAznpOONWzxWCXuQ1SDlxJ/Y0Z03G+ovS5c7OWlo5+EQVIJg769msW96etRfusl60jrUQzNQuEIDwVIXbkx3vNOw8WMF3NruiAXlFoYwJugKp41BDEqMLy3aCsg4OvsX/ylScax7k0avBvFMCp+d/85mmsLnTXMdn0/vlVm3a8v76CR",
+        "joiner_offer": "{\"account\":\"2fYtRY8g36vouXvfE2ysTB9foJeA5L7AAZNEF5faBhsC\",\"relay\":\"wss://relay.example\",\"signature\":\"SpYvjuyKsuQo/TxYmlEAFsrnBHv/1Gf/MkG1AaEzcAmgdF08zHmlr+lpTdPy2oRjSz4RS2eoyVO4qjkrHtFxDQ==\"}",
+        "joiner_offer_sealed": "lq7ykjZSMY9WCxC5IGg1pfqFYuBtncrsCa+ahZCYonc1eiLwdrBLbv9ZA9GXtaAZC8wPnN+uWwfJcAa2wKzNJAGlrO4/Tad+TIplbqbn5xeZVjn9JOTuLw75ygoi5OYRQ24B9Qsogqk6Gl7ZUqC65EqpmY+i0ffBCnajPvnjhW21BaVVzD1evvMsKgwMqYcP+Ruk3f9iU8hRj4urtD/12Xnco2J4CNZSbsacNvAqpyB5avRSA8R1CvaKytm7uf3ua/EM5mGuVN/j2Oxczd8J"
+      }
+    },
+    {
+      "name": "pairing_without_a_name",
+      "inputs": {
+        "code": "9-abandon-zoo",
+        "session": "FbJ1V/JH9AFe9FpmDmnlNw==",
+        "host": "relay.example",
+        "opener_scalar": "vPZ6m2thRUjvFYkm0fXIezkIvOK3QJKG7sUzMumC2Qg=",
+        "joiner_scalar": "fJ5pr7puovlnK2ngVcSSnT77jtztz3esR9HnSlHqBQ4=",
+        "opener": {
+          "signing_seed": "BIsT39RgarB5ig+jiTdH7qqhm1324Tazmk4MXGbcZGo=",
+          "dh_secret": "ivF7/NVZVxgo68ET180l9VuoxGhe1O9WctzPHYea7uE="
+        },
+        "joiner": {
+          "signing_seed": "SVcuyb98jLsfLrds24qkphgcKqgasRtjjMa6R1ER84c=",
+          "dh_secret": "9VJKXsZLeSVCDYZmqEF7xXFEfzmjbsduJ0fhs+E/I0c="
+        },
+        "relay": "wss://relay.example",
+        "opener_name": null
+      },
+      "outputs": {
+        "channel_id": "G3NpbHZlci1tZXNzZW5nZXIvdjEvcGFpcmluZwZvcGVuZXIGam9pbmVyDXJlbGF5LmV4YW1wbGU=",
+        "generator_string": "EUNQYWNlUmlzdHJldHRvMjU1DTktYWJhbmRvbi16b29fAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4G3NpbHZlci1tZXNzZW5nZXIvdjEvcGFpcmluZwZvcGVuZXIGam9pbmVyDXJlbGF5LmV4YW1wbGUQFbJ1V/JH9AFe9FpmDmnlNw==",
+        "generator": "THbmECybPXC53U8CaBC50MlEB7Ib5VC+QtWc1CFJD0s=",
+        "ya": "MGKFJqTIwDcbIf+CoJq83VqhFNeS4n8nO5TYeOx2xEI=",
+        "yb": "xLovdtpv5wyyN4vbgQnoHj9ROuSxsk/5X9/OczrZKw0=",
+        "ya_message": "ATBihSakyMA3GyH/gqCavN1aoRTXkuJ/JzuU2HjsdsRC",
+        "k": "/iOMq4wps3EPRjV6Hqe/90RritRo56PbIJTSv4rFA3w=",
+        "transcript": "IDBihSakyMA3GyH/gqCavN1aoRTXkuJ/JzuU2HjsdsRCBm9wZW5lciDEui922m/nDLI3i9uBCegeP1E65LGyT/lf385zOtkrDQZqb2luZXI=",
+        "isk": "GqbHKN3oHfq7IeWz7NnzXxAIqpffW+JSIUVrb5wIFYJzVT46WX8u98D4kVRUtjWROI3o1fRZhdiHB0oxMg4UiA==",
+        "sid_output": "ZBQ9+NytZJmtfEyV8lqtgIp4roVeIP5wwszR5eNk6VRSO7d06kl4cCbp2lGlYN6nKfDit6bTqUjzc+sZHmPJFg==",
+        "keys_info": "silver-messenger/v1/pairing-keys",
+        "opener_confirm_key": "HtD9Ek7xaUBLbFpiuE9ECDIkb5fJ95S4Xvd7rwMlSLU=",
+        "joiner_confirm_key": "R9JnHGt5tUqSvPzAlTsfD8gSwc1ATUW5KrwJYO8DOMw=",
+        "opener_seal_key": "DgNMorhMgIF03TNRLLwxdc34XW93pYrHnT/39KN4Cgo=",
+        "joiner_seal_key": "0Nv7L76EnnGXrim6JkIB7PC+kUPt88byoBMncHqZWKk=",
+        "opener_confirmation": "St5cCrx/L4FwHSlbI4oC91OH16evhPK1DbltO1QnNDo=",
+        "joiner_confirmation": "6RaalCuvZRyllu7t8YkmDlXXEvjQQ3FNMROosPvLaXw=",
+        "offer_domain": "silver-messenger/v1/pairing-offer",
+        "opener_offer_signed": "ZBQ9+NytZJmtfEyV8lqtgIp4roVeIP5wwszR5eNk6VRSO7d06kl4cCbp2lGlYN6nKfDit6bTqUjzc+sZHmPJFgCZ6HqNUheWxZup7OzbLmpvOh7YDqCIvhBKs08mDq1EAxN3c3M6Ly9yZWxheS5leGFtcGxlAAA=",
+        "opener_offer": "{\"account\":\"BMnz2CXfYkwNGcm7fYd6cXv8GLkE2WZbdjwtvCnPhv3U\",\"relay\":\"wss://relay.example\",\"signature\":\"LSpVjwXBnVK5lYH5IflxLupOUr8/lspcTln2AVpdclIxl//TbjSA0VBbUoFfDVtKCtdHjlvf4csnB+8RUV1BBQ==\"}",
+        "opener_offer_sealed": "nlyJsjNnZ1Iq8wRGhFXTOulyhBHqxIf1Roe5eXixBVxCMFXnqdtwBu78pA2heNtEMnfuo0JMvGQBLlHtdvbSyO2dS7wgxv8hiKQEB+XmFhOQBo7Zp9FVeAG/euCU6u9qMVMqHFUr/hvmQQEAyV6ZdU3UgXTQbftTcI6SSKjkbKkuBZIjHsi+IdYzlxAdNT6oHAFpCdpo8F5NAjMJ9byYXvgTwjKFLsLH5eo15IChoBf10TkVfwE3xtBlCZEFKnIkpBgW31WWs0VQMMv+nQu6",
+        "joiner_offer": "{\"account\":\"2fYtRY8g36vouXvfE2ysTB9foJeA5L7AAZNEF5faBhsC\",\"relay\":\"wss://relay.example\",\"signature\":\"pVnjdKSVdugj5r/lo7VkC4R2toB1P/5E0/uP/A5VGWzXJWwiTWuRpd1Lld+Rr9ag4zcQpGDx/l20V4gBHvREAA==\"}",
+        "joiner_offer_sealed": "MFWHF3p+NfptTvZiFgXN23ONFKFznZRwbtCvLy0o5x/4THs69kt8mLbBeV2OitgvK6XEoU6+Sp86/dXfj+4tQI0FpAMnm46DuUCAKcQADpZTx516HoDZSh0g4jOIf6RNQmG9vEMfhOQevajomHKb0cZWltvjrM3j4I2NYTMWyHaWQ2qkyTJewPm9wSh3PZpNm3p/3SKUyJE3MJZoDo1kdyw4+W9rHlH+DHN5dEOq5c4GrVHDa3WXTxW6aF1nkhBgRMtpHJdpAXUG97C23Wsi"
+      }
+    }
+  ]
+}

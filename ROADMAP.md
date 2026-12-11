@@ -12,7 +12,7 @@ Numbers never move: the code, the tests and the audit reports cite them.
 
 ## Where it stands
 
-67 items in 11 phases, 63 shipped. What is open, and what each waits on:
+68 items in 11 phases, 63 shipped. What is open, and what each waits on:
 
 | # | Item | Waits on |
 | --- | --- | --- |
@@ -22,6 +22,7 @@ Numbers never move: the code, the tests and the audit reports cite them.
 | 49 | [Usernames scoped to a relay](#49-usernames-scoped-to-a-relay) | a need that has not appeared; parked |
 | 64 | [The identity key somewhere the memory is not](#64-the-identity-key-somewhere-the-memory-is-not) | a decision; not a condition of 1.0 |
 | 67 | [Unlocking with a security key](#67-unlocking-with-a-security-key) | a real key tried by hand on Windows 11 and through the Windows 10 helper, then a release; not a condition of 1.0 |
+| 68 | [Safer contact onboarding](#68-safer-contact-onboarding) | a release |
 
 Phases: [1](#phase-1-make-what-exists-reliable) make what exists
 reliable · [2](#phase-2-complete-the-trust-model) complete the trust
@@ -812,6 +813,7 @@ with the questions that come in.
 | 65 | [The documents](#65-the-documents) | L | Shipped in 0.18.1 |
 | 66 | [The two files outside the generation record](#66-the-two-files-outside-the-generation-record) | S | Shipped in 0.19.0 |
 | 67 | [Unlocking with a security key](#67-unlocking-with-a-security-key) | L | Open: the code is in, a real key by hand next |
+| 68 | [Safer contact onboarding](#68-safer-contact-onboarding) | L | Open: the code is in, a release next |
 
 ### 55. Independent review
 
@@ -1166,6 +1168,34 @@ identity key (item 64), and not a condition of 1.0.
   guide's note comes with the release.
 - [ ] 67.7 A real key by hand: enroll, unlock, a spare, remove, on
   Linux, through Windows 11's API and through the Windows 10 helper.
+
+### 68. Safer contact onboarding
+
+Open (L): the code is in; it ships with the next release.
+
+Adding someone safely without comparing sixty digits, and getting an
+account back after a lost computer. Checking a safety number says when
+and how it was checked, and a changed key asks for one again; a backup
+can be planned, kept in a folder, and opened with twelve recovery words
+as well as a passphrase, and a restore says which groups to ask back
+into; two people together or on a call can add each other, verified, by
+reading a short code like `417-maple-walnut` that the relay pairs
+through CPace (draft-irtf-cfrg-cpace) without learning either key. A
+1.x feature the relay offers as `pairing`; protocol v4 is unchanged. The
+argument and the choices are in
+[docs/design/onboarding.md](docs/design/onboarding.md) and
+[docs/design/pairing.md](docs/design/pairing.md).
+
+- [x] 68.1 Safety-number checks: when and how a contact was verified,
+  shown by `/whois`, and a key change that asks for a check again.
+- [x] 68.2 Backups: `/backup setup` on a schedule into a folder,
+  recovery words, the restore on the first start, groups to ask back
+  into.
+- [x] 68.3 Pairing by short code: CPace in `silver-protocol` with the
+  draft's test vectors, the relay's `pairing` feature with its limits,
+  `/invite code`, `/add code` and `/pair`; relay-attack cases, a fuzz
+  target, `docs/vectors/pairing.json`.
+- [ ] 68.4 The release, with its upgrade note.
 
 ## Standing rules
 

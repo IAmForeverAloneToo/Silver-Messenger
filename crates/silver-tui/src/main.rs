@@ -134,6 +134,12 @@ struct Args {
     #[arg(long, requires = "export_backup")]
     with_history: bool,
 
+    /// With --export-backup: seal the backup under twelve recovery words
+    /// drawn for you and printed once, instead of a passphrase you choose.
+    /// Nobody can guess them; write them down.
+    #[arg(long, requires = "export_backup")]
+    recovery_words: bool,
+
     /// Restore identity and contacts from a backup file into the data
     /// directory, then exit. Refuses to replace an existing identity unless
     /// --force is given.
@@ -480,13 +486,17 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
     }
 
     if let Some(path) = args.import_backup {
-        let passphrase = backup_passphrase(&secrets, "Backup passphrase: ")?;
+        let passphrase = backup_passphrase(&secrets, "Backup passphrase or recovery words: ")?;
         let payload = silver_client::read_backup(&path, &passphrase)?;
         let user_id = silver_protocol::Identity::from_secrets(&payload.identity).user_id();
+        let groups = payload.groups.clone();
         let lines = silver_client::import_backup(&store, payload, args.force)?;
         println!("Restored identity {user_id} into {}.", data_dir.display());
         if lines > 0 {
             println!("{lines} line(s) of history came back with it.");
+        }
+        for line in restore_notes(&groups, &store.load_contacts()?) {
+            println!("{line}");
         }
         return Ok(());
     }
@@ -551,6 +561,10 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
     // A first run may be a second computer: offer to link it rather than
     // start an identity of its own.
     let onboarded_link = onboarded.as_ref().and_then(|o| o.link.clone());
+    let mut restore_notes = onboarded
+        .as_ref()
+        .map(|o| o.notes.clone())
+        .unwrap_or_default();
     let link = args.link
         || onboarded_link.is_some()
         || (created && onboarded.is_none() && offer_link(&secrets)?);
@@ -561,9 +575,21 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
     }
     if let Some(path) = args.export_backup {
         let passphrase = match &secrets.backup_passphrase {
+            _ if args.recovery_words => {
+                let words = silver_client::new_recovery_words();
+                println!(
+                    "Your recovery words. Write them down and keep them apart from this computer; they open this backup and are not shown again:"
+                );
+                println!();
+                println!("    {}", words.as_str());
+                println!();
+                words
+            }
             Some(p) => p.clone(),
             None => {
-                println!("Choose a passphrase for the backup file; it is needed to restore it.");
+                println!(
+                    "Choose a passphrase for the backup file; it is needed to restore it. (--recovery-words draws twelve words for you instead, which nobody can guess.)"
+                );
                 new_passphrase(
                     &mut EnvSecrets {
                         passphrase: None,
@@ -575,6 +601,10 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
             }
         };
         let lines = silver_client::export_backup(&store, &path, &passphrase, args.with_history)?;
+        let mut config = store.load_config()?;
+        config.last_backup_ms = Some(silver_protocol::now_ms());
+        config.last_backup_path = Some(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
+        store.save_config(&config)?;
         println!(
             "Backup of identity {} and {} contact(s){} written to {}.",
             identity.user_id(),
@@ -826,6 +856,7 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
         if let Some(release) = newer_release.take() {
             app.offer_update(release);
         }
+        app.note_restore(std::mem::take(&mut restore_notes));
 
         // Debug builds only: a panic on request, for the terminal test.
         #[cfg(debug_assertions)]
@@ -977,6 +1008,44 @@ fn open_protected(store: &mut Store, secrets: &mut EnvSecrets) -> anyhow::Result
         Protection::Passphrase => unlock(store, secrets),
         Protection::SecurityKey => securitykey::unlock(store, secrets),
     }
+}
+
+/// What to say after a restore: the old installation, and the groups,
+/// which a backup names but cannot bring back.
+pub(crate) fn restore_notes(
+    groups: &[silver_client::BackedUpGroup],
+    contacts: &[silver_client::Contact],
+) -> Vec<String> {
+    let mut lines = vec![
+        "If the installation this backup came from still runs, stop it and erase it: two copies of one identity split its messages between them. For a second computer, link it instead (silver --link).".to_owned(),
+        "Your contacts' clients start new sessions with this one by themselves.".to_owned(),
+    ];
+    if !groups.is_empty() {
+        lines.push(format!(
+            "You were in {} group(s). Groups cannot come back from a backup, because their keys move on: ask an admin of each to add you again, or use its invite link.",
+            groups.len()
+        ));
+        for group in groups {
+            let admins: Vec<String> = group
+                .admins
+                .iter()
+                .map(|a| match contacts.iter().find(|c| c.user_id == *a) {
+                    Some(c) => format!("{} ({a})", c.display_name()),
+                    None => a.to_string(),
+                })
+                .collect();
+            lines.push(format!(
+                "  {}: {}",
+                group.display_name(),
+                if admins.is_empty() {
+                    "no admin named".to_owned()
+                } else {
+                    format!("admin(s) {}", admins.join(", "))
+                }
+            ));
+        }
+    }
+    lines
 }
 
 fn backup_passphrase(secrets: &EnvSecrets, prompt: &str) -> anyhow::Result<Zeroizing<String>> {

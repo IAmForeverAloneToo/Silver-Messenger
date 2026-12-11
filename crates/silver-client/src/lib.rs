@@ -21,6 +21,7 @@ pub mod invite;
 pub mod keystore;
 pub mod linking;
 mod outbox;
+pub mod pairing;
 pub mod preview;
 pub mod proxy;
 pub mod receipts;
@@ -36,7 +37,10 @@ pub mod update;
 pub mod vault;
 
 pub use addresses::{AddressBook, SharedAddresses};
-pub use backup::{BackupPayload, export_backup, import_backup, read_backup};
+pub use backup::{
+    BackedUpGroup, BackupKey, BackupPayload, BackupPlan, export_backup, import_backup,
+    new_recovery_words, read_backup, write_planned_backup,
+};
 pub use connection::{
     Client, ClientError, ClientEvent, DEFAULT_RELAY_URL, Delivery, KeyPackageStatus, Lookup,
     PostAnswer, Progress, SequencerAnswer, TransparencyEvent, observe_relay,
@@ -80,7 +84,7 @@ pub const BUNDLE_CAPABILITIES: &[&str] = &[silver_protocol::bundle::capability::
 pub use silver_protocol as protocol;
 pub use store::{
     Config, Contact, ContactRequest, Conversation, Declined, Deletion, Direction, HeldMessage,
-    HistoryEntry, LOG_FILE, MAX_DECLINED, Missing, Protection, Reaction, Store,
+    HistoryEntry, LOG_FILE, MAX_DECLINED, Missing, Protection, Reaction, Store, VerifiedHow,
 };
 pub use tls::{ConnectOptions, Observed, Pin};
 pub use vault::{FileCipher, VaultError};

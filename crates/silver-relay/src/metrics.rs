@@ -327,6 +327,26 @@ pub fn render(state: &RelayState, tls: Option<&CertStore>) -> String {
         c.refused_group_posts,
     );
     t.gauge(
+        "silver_relay_pairings_open",
+        "Nameplates open for pairing by short code right now.",
+        c.open_pairings as u64,
+    );
+    t.counter(
+        "silver_relay_pairings_opened_total",
+        "Nameplates handed out for pairing by short code.",
+        c.pairings_opened,
+    );
+    t.counter(
+        "silver_relay_pairings_joined_total",
+        "Joins that took a nameplate.",
+        c.pairings_joined,
+    );
+    t.counter(
+        "silver_relay_pairings_refused_total",
+        "Pairing opens and joins refused (the hourly budget, the cap, an unknown or an already used nameplate).",
+        c.refused_pairings,
+    );
+    t.gauge(
         "silver_relay_devices",
         "Linked devices: identities whose bundle carries a device certificate.",
         s.devices,

@@ -4264,6 +4264,23 @@ impl Store {
         self.read_json_or_default(GROUPS_FILE)
     }
 
+    /// The groups this account is in, as a backup lists them: who to ask
+    /// to be added again after a restore, since no MLS state is in one.
+    pub(crate) fn groups_for_backup(&self) -> anyhow::Result<Vec<crate::backup::BackedUpGroup>> {
+        let file = self.load_groups()?;
+        Ok(file
+            .groups
+            .iter()
+            .filter(|(_, r)| matches!(r.state, GroupState::Active | GroupState::OutOfSync { .. }))
+            .map(|(id, r)| crate::backup::BackedUpGroup {
+                id: *id,
+                name: r.name.clone(),
+                alias: r.alias.clone(),
+                admins: r.admins(),
+            })
+            .collect())
+    }
+
     /// Whether any group is known here, in whatever state.
     pub(crate) fn has_groups(&self) -> anyhow::Result<bool> {
         let file = self.load_groups()?;

@@ -272,8 +272,89 @@ def group_mailbox_posts_need_the_capability_and_a_budget(relay):
     assert relay.metric("silver_relay_group_items") == 0
 
 
+def pairing_codes_cannot_be_guessed_twice_or_in_bulk(relay):
+    """Each join of a pairing is one guess at its code (section 7.7). The
+    first join takes the nameplate, right or wrong, so a guesser gets one
+    try per nameplate; and opens and joins together come out of one hourly
+    budget per address, kept across reconnects (6 an hour here)."""
+    opener = WS(relay.port)
+    opener.recv()
+    opener.send({"type": "pair_open"})
+    opened = opener.recv()
+    assert opened.get("type") == "pair_opened", opened
+    nameplate = opened["nameplate"]
+    first = WS(relay.port)
+    first.recv()
+    first.send({"type": "pair_join", "nameplate": nameplate})
+    assert first.recv().get("type") == "pair_opened"
+    tries, refused, limited = 0, 0, 0
+    for _ in range(20):
+        w = WS(relay.port)
+        w.recv()
+        w.send({"type": "pair_join", "nameplate": nameplate})
+        reply = w.recv()
+        if reply.get("type") == "pair_opened":
+            tries += 1
+        elif reply.get("code") == "exists":
+            refused += 1
+        elif reply.get("code") == "rate_limited":
+            limited += 1
+        w.s.close()
+    assert tries == 0, f"{tries} more joins took a nameplate someone had joined"
+    assert refused <= 4, f"{refused} joins answered against a budget of 6 an hour"
+    assert limited >= 16, f"only {limited} of 20 joins over the budget refused"
+    assert relay.metric("silver_relay_pairings_joined_total") == 1
+
+
+def pairing_nameplates_cannot_be_squatted_past_the_cap(relay):
+    """Opening nameplates and holding them costs the opener's hourly
+    budget, and the relay holds a fixed number at most (4 here), so
+    squatting is bounded; nothing of a pairing is written to disk."""
+    held = []
+    for i in range(12):
+        w = WS(relay.port, headers=(f"X-Forwarded-For: 198.51.100.{i}",))
+        w.recv()
+        w.send({"type": "pair_open"})
+        reply = w.recv()
+        if reply.get("type") == "pair_opened":
+            held.append(w)
+        else:
+            assert reply.get("code") in ("storage_full", "rate_limited"), reply
+    assert len(held) <= 4, f"{len(held)} nameplates open against a cap of 4"
+    assert relay.metric("silver_relay_pairings_open") == len(held)
+    for w in held:
+        w.s.close()
+    deadline = time.time() + 5
+    while relay.metric("silver_relay_pairings_open") and time.time() < deadline:
+        time.sleep(0.1)
+    assert relay.metric("silver_relay_pairings_open") == 0, "nameplates outlived their openers"
+
+
+def pairing_connections_carry_nothing_else(relay):
+    """A pairing connection never logs in, so it must not be a way to use
+    the relay as an identity or to queue mail."""
+    w = WS(relay.port)
+    w.recv()
+    w.send({"type": "pair_open"})
+    assert w.recv().get("type") == "pair_opened"
+    for frame in (
+        {"type": "lookup", "user_id": "11111111111111111111111111111111"},
+        {"type": "blob_get", "blob": os.urandom(16).hex()},
+        {"type": "pair_open"},
+    ):
+        w.send(frame)
+        reply = w.recv()
+        assert reply.get("code") == "malformed", (frame, reply)
+    w.send({"type": "pair_msg", "data": b64(64)})
+    assert w.recv().get("code") == "not_found", "a message went somewhere before anyone joined"
+
+
 RELAY_ARGS = {
     address_creations_are_capped_across_reconnects: ("--address-creations-per-hour", "5"),
+    pairing_codes_cannot_be_guessed_twice_or_in_bulk: ("--pairings-per-hour", "6"),
+    pairing_nameplates_cannot_be_squatted_past_the_cap: (
+        "--max-pairings", "4", "--trusted-proxy", "127.0.0.1",
+    ),
 }
 
 ATTACKS = [
@@ -286,6 +367,9 @@ ATTACKS = [
     subscribe_floods_are_throttled,
     group_mailbox_fetches_are_throttled,
     group_mailbox_posts_need_the_capability_and_a_budget,
+    pairing_codes_cannot_be_guessed_twice_or_in_bulk,
+    pairing_nameplates_cannot_be_squatted_past_the_cap,
+    pairing_connections_carry_nothing_else,
 ]
 
 

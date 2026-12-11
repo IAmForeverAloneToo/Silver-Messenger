@@ -256,6 +256,19 @@ pub struct Config {
     /// (`/mute`). A mention still notifies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub muted: BTreeMap<String, Option<u64>>,
+    /// Backups the client writes itself (`/backup setup`): where, how
+    /// often, and the key the recovery words stretched to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<crate::backup::BackupPlan>,
+    /// When the last backup was written, by any means, and where.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup_path: Option<PathBuf>,
+    /// When the client last said that there is no recent backup, so it
+    /// says so once a week at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_reminded_ms: Option<u64>,
 }
 
 fn default_downloads_quota_mib() -> u64 {
@@ -371,6 +384,10 @@ impl Default for Config {
             reader: false,
             previews: default_previews(),
             muted: BTreeMap::new(),
+            backup: None,
+            last_backup_ms: None,
+            last_backup_path: None,
+            backup_reminded_ms: None,
         }
     }
 }
@@ -403,6 +420,23 @@ pub struct Contact {
     /// not this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_by: Option<UserId>,
+    /// When the verified mark was last set (milliseconds), kept after the
+    /// mark is cleared by a key change so the client can say when the
+    /// number was compared. `None` for marks set before 1.2.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at_ms: Option<u64>,
+    /// How the mark was last set; `None` for marks set before 1.2.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_how: Option<VerifiedHow>,
+    /// When their encryption key changed after the mark had been set,
+    /// which cleared it. The safety number is made of the identity key,
+    /// so it is the same as before: what there is to check is whether
+    /// they replaced the key themselves (`docs/design/onboarding.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_changed_at_ms: Option<u64>,
+    /// The one-time hint to compare safety numbers has been shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_hint_shown: bool,
     /// Capabilities their last message advertised; see
     /// [`silver_protocol::envelope::capability`].
     #[serde(default)]
@@ -439,6 +473,23 @@ pub struct Contact {
     pub best_pq: Option<crate::sessions::PqLevel>,
 }
 
+/// How a contact's verified mark was set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifiedHow {
+    /// The user compared safety numbers and typed `/verify ok`.
+    Number,
+    /// One of the account's other devices said so (`sync contact`, or the
+    /// snapshot a new device is given).
+    Synced,
+    /// Added by pairing with a short code that the user says went between
+    /// the two of them in person or on a call (`/pair yes`).
+    Code,
+    /// A way a later version recorded; the contact is still verified.
+    #[serde(other)]
+    Other,
+}
+
 impl Contact {
     pub fn new(user_id: UserId) -> Self {
         Self {
@@ -450,6 +501,10 @@ impl Contact {
             verified: false,
             pinned_by: None,
             verified_by: None,
+            verified_at_ms: None,
+            verified_how: None,
+            key_changed_at_ms: None,
+            verify_hint_shown: false,
             caps: Vec::new(),
             auto_files: false,
             revoked: false,
@@ -488,10 +543,48 @@ impl Contact {
         self.pinned_by = None;
     }
 
-    /// Set the verified mark, this device's own doing.
+    /// Set the verified mark, this device's own doing: by comparing safety
+    /// numbers when set, and the mark simply taken away when cleared.
     pub fn set_verified(&mut self, verified: bool) {
-        self.verified = verified;
+        if verified {
+            self.mark_verified(VerifiedHow::Number, silver_protocol::now_ms(), None);
+        } else {
+            self.verified = false;
+            self.verified_by = None;
+        }
+    }
+
+    /// Set the verified mark, saying how and when; `by` is the linked
+    /// device whose `sync contact` said so, when it was not this one.
+    pub fn mark_verified(&mut self, how: VerifiedHow, at_ms: u64, by: Option<UserId>) {
+        self.verified = true;
+        self.verified_by = by;
+        self.verified_at_ms = Some(at_ms);
+        self.verified_how = Some(how);
+        self.key_changed_at_ms = None;
+        self.verify_hint_shown = true;
+    }
+
+    /// Their encryption key changed: clear the mark, remembering when, if
+    /// there was one. Whether it was set is the answer.
+    pub fn note_key_change(&mut self, at_ms: u64) -> bool {
+        let was = self.verified;
+        if was {
+            self.key_changed_at_ms = Some(at_ms);
+        }
+        self.verified = false;
         self.verified_by = None;
+        was
+    }
+
+    /// Their identity itself changed (a succession): nothing compared
+    /// before says anything about the new one.
+    pub fn forget_verification(&mut self) {
+        self.verified = false;
+        self.verified_by = None;
+        self.verified_at_ms = None;
+        self.verified_how = None;
+        self.key_changed_at_ms = None;
     }
 
     /// Undo what one of the account's own devices said about this

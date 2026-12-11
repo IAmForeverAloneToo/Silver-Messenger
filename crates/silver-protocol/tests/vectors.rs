@@ -3655,3 +3655,273 @@ fn address() {
         replay_address,
     );
 }
+
+// ---------------------------------------------------------------------------
+// pairing.json
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+struct PairingIn {
+    /// The code as written.
+    code: String,
+    #[serde(with = "b64_array")]
+    session: [u8; 16],
+    /// The relay's host, as `normalize_host` leaves it.
+    host: String,
+    /// Each side's scalar as `sample_scalar` would draw it: 32 bytes read
+    /// little-endian, every bit above the 252nd cleared.
+    #[serde(with = "b64_array")]
+    opener_scalar: [u8; 32],
+    #[serde(with = "b64_array")]
+    joiner_scalar: [u8; 32],
+    opener: Seeds,
+    joiner: Seeds,
+    relay: String,
+    opener_name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PairingOut {
+    channel_id: Bytes,
+    generator_string: Bytes,
+    #[serde(with = "b64_array")]
+    generator: [u8; 32],
+    /// The opener's point and the joiner's, and each message as it goes
+    /// in a `pair_msg` frame.
+    #[serde(with = "b64_array")]
+    ya: [u8; 32],
+    #[serde(with = "b64_array")]
+    yb: [u8; 32],
+    ya_message: Bytes,
+    #[serde(with = "b64_array")]
+    k: [u8; 32],
+    transcript: Bytes,
+    isk: Bytes,
+    sid_output: Bytes,
+    keys_info: String,
+    /// Opener's confirmation key, joiner's, opener's seal key, joiner's.
+    #[serde(with = "b64_array")]
+    opener_confirm_key: [u8; 32],
+    #[serde(with = "b64_array")]
+    joiner_confirm_key: [u8; 32],
+    #[serde(with = "b64_array")]
+    opener_seal_key: [u8; 32],
+    #[serde(with = "b64_array")]
+    joiner_seal_key: [u8; 32],
+    #[serde(with = "b64_array")]
+    opener_confirmation: [u8; 32],
+    #[serde(with = "b64_array")]
+    joiner_confirmation: [u8; 32],
+    offer_domain: String,
+    /// What the opener's offer signature is over, after the domain.
+    opener_offer_signed: Bytes,
+    opener_offer: String,
+    opener_offer_sealed: Bytes,
+    joiner_offer: String,
+    joiner_offer_sealed: Bytes,
+}
+
+fn lv(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        // Every part here is shorter than 128 bytes but the zero padding,
+        // which is shorter than 16384: one or two LEB128 bytes.
+        let n = part.len();
+        if n < 128 {
+            out.push(n as u8);
+        } else {
+            out.push((n & 0x7f) as u8 | 0x80);
+            out.push((n >> 7) as u8);
+        }
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+fn replay_pairing(input: &PairingIn) -> PairingOut {
+    use curve25519_dalek::ristretto::CompressedRistretto;
+    use curve25519_dalek::scalar::Scalar;
+    use hmac::{Hmac, Mac};
+    use sha2::Sha512;
+    use silver_protocol::pairing::{
+        CPACE_DSI, Code, Exchange, KEYS_INFO, OFFER_DOMAIN, Offer, PAIRING_DOMAIN, PairMessage,
+        Role, calculate_generator, channel_id, generator_string,
+    };
+
+    let code: Code = input.code.parse().unwrap();
+    assert_eq!(code.to_string(), input.code);
+    let ci = lv(&[PAIRING_DOMAIN, b"opener", b"joiner", input.host.as_bytes()]);
+    assert_eq!(ci, channel_id(&input.host));
+    let prs = input.code.as_bytes();
+    let gen_str = generator_string(CPACE_DSI, prs, &ci, &input.session);
+    let zpad = 128 - 1 - (prs.len() + 1) - (CPACE_DSI.len() + 1);
+    assert_eq!(
+        gen_str,
+        lv(&[CPACE_DSI, prs, &vec![0; zpad], &ci, &input.session])
+    );
+    let g = calculate_generator(prs, &ci, &input.session);
+    let hash: [u8; 64] = Sha512::digest(&gen_str).into();
+    assert_eq!(
+        g,
+        curve25519_dalek::ristretto::RistrettoPoint::from_uniform_bytes(&hash)
+    );
+
+    let ya_scalar = Scalar::from_canonical_bytes(input.opener_scalar).unwrap();
+    let yb_scalar = Scalar::from_canonical_bytes(input.joiner_scalar).unwrap();
+    let a = Exchange::start_with(Role::Opener, &code, &input.session, &input.host, ya_scalar);
+    let b = Exchange::start_with(Role::Joiner, &code, &input.session, &input.host, yb_scalar);
+    let (ya, yb) = (a.message(), b.message());
+    assert_eq!(ya, (g * ya_scalar).compress().to_bytes());
+    let k = (CompressedRistretto(yb).decompress().unwrap() * ya_scalar)
+        .compress()
+        .to_bytes();
+    let mut transcript = lv(&[&ya, b"opener"]);
+    transcript.extend(lv(&[&yb, b"joiner"]));
+    let mut isk_input = lv(&[b"CPaceRistretto255_ISK", &input.session, &k]);
+    isk_input.extend_from_slice(&transcript);
+    let isk: [u8; 64] = Sha512::digest(&isk_input).into();
+    let mut sid_input = b"CPaceSidOutput".to_vec();
+    sid_input.extend_from_slice(&transcript);
+    let sid: [u8; 64] = Sha512::digest(&sid_input).into();
+    let mut okm = [0u8; 128];
+    Hkdf::<Sha512>::new(None, &isk)
+        .expand(KEYS_INFO, &mut okm)
+        .unwrap();
+    let key = |i: usize| -> [u8; 32] { okm[i * 32..(i + 1) * 32].try_into().unwrap() };
+    let confirmation = |key: [u8; 32], ad: &[u8]| -> [u8; 32] {
+        let mut mac = <Hmac<Sha512> as hmac::KeyInit>::new_from_slice(&key).unwrap();
+        mac.update(ad);
+        mac.update(&sid);
+        mac.finalize().into_bytes()[..32].try_into().unwrap()
+    };
+
+    let opener_agreed = a.finish(&yb).unwrap();
+    let joiner_agreed = b.finish(&ya).unwrap();
+    assert_eq!(opener_agreed.session_output(), &sid);
+    assert_eq!(joiner_agreed.session_output(), &sid);
+    let opener_confirmation = opener_agreed.confirmation();
+    let joiner_confirmation = joiner_agreed.confirmation();
+    assert_eq!(opener_confirmation, confirmation(key(0), b"opener"));
+    assert_eq!(joiner_confirmation, confirmation(key(1), b"joiner"));
+    joiner_agreed
+        .check_confirmation(&opener_confirmation)
+        .unwrap();
+    opener_agreed
+        .check_confirmation(&joiner_confirmation)
+        .unwrap();
+
+    let opener = input.opener.identity();
+    let joiner = input.joiner.identity();
+    let opener_offer = Offer::new(
+        opener.user_id(),
+        input.relay.clone(),
+        input.opener_name.clone(),
+    );
+    let opener_sealed = opener_agreed.seal_offer(&opener, opener_offer).unwrap();
+    let joiner_sealed = joiner_agreed
+        .seal_offer(
+            &joiner,
+            Offer::new(joiner.user_id(), input.relay.clone(), None),
+        )
+        .unwrap();
+    let open = |key: [u8; 32], sealed: &[u8]| -> Vec<u8> {
+        use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+        ChaCha20Poly1305::new_from_slice(&key)
+            .unwrap()
+            .decrypt(
+                &Nonce::default(),
+                Payload {
+                    msg: sealed,
+                    aad: &sid,
+                },
+            )
+            .unwrap()
+    };
+    let opener_plain = open(key(2), &opener_sealed);
+    let joiner_plain = open(key(3), &joiner_sealed);
+    let opened = joiner_agreed.open_offer(&opener_sealed).unwrap();
+    assert_eq!(opened.account, opener.user_id());
+    assert_eq!(
+        opener_agreed.open_offer(&joiner_sealed).unwrap().account,
+        joiner.user_id()
+    );
+
+    let mut signed = sid.to_vec();
+    signed.push(0);
+    signed.extend_from_slice(opener.user_id().as_bytes());
+    signed.extend(lv(&[
+        input.relay.as_bytes(),
+        input.opener_name.as_deref().unwrap_or_default().as_bytes(),
+        b"",
+    ]));
+    opener
+        .user_id()
+        .verify(OFFER_DOMAIN, &signed, &opened.signature)
+        .unwrap();
+
+    PairingOut {
+        channel_id: Bytes(ci),
+        generator_string: Bytes(gen_str),
+        generator: g.compress().to_bytes(),
+        ya,
+        yb,
+        ya_message: Bytes(PairMessage::Point(ya).encode()),
+        k,
+        transcript: Bytes(transcript),
+        isk: Bytes(isk.to_vec()),
+        sid_output: Bytes(sid.to_vec()),
+        keys_info: utf8(KEYS_INFO),
+        opener_confirm_key: key(0),
+        joiner_confirm_key: key(1),
+        opener_seal_key: key(2),
+        joiner_seal_key: key(3),
+        opener_confirmation,
+        joiner_confirmation,
+        offer_domain: utf8(OFFER_DOMAIN),
+        opener_offer_signed: Bytes(signed),
+        opener_offer: String::from_utf8(opener_plain).unwrap(),
+        opener_offer_sealed: Bytes(opener_sealed),
+        joiner_offer: String::from_utf8(joiner_plain).unwrap(),
+        joiner_offer_sealed: Bytes(joiner_sealed),
+    }
+}
+
+/// A scalar as `sample_scalar` draws one, from a label.
+fn pairing_scalar(label: &str) -> [u8; 32] {
+    let mut bytes = label32(label);
+    bytes[31] &= 0x0f;
+    bytes
+}
+
+#[test]
+fn pairing() {
+    let base = PairingIn {
+        code: "417-maple-walnut".into(),
+        session: label32("pairing session")[..16].try_into().unwrap(),
+        host: "relay.example".into(),
+        opener_scalar: pairing_scalar("pairing opener scalar"),
+        joiner_scalar: pairing_scalar("pairing joiner scalar"),
+        opener: alice(),
+        joiner: bob(),
+        relay: "wss://relay.example".into(),
+        opener_name: Some("Alice".into()),
+    };
+    run(
+        "pairing.json",
+        "Pairing by short code (section 7.7): CPace on ristretto255 with \
+         SHA-512 (draft-irtf-cfrg-cpace-21) with the code as the password, \
+         every intermediate value, the keys derived from the agreed key, \
+         both confirmations, and both offers signed and sealed.",
+        vec![
+            ("pairing", base.clone()),
+            (
+                "pairing_without_a_name",
+                PairingIn {
+                    code: "9-abandon-zoo".into(),
+                    opener_name: None,
+                    ..base
+                },
+            ),
+        ],
+        replay_pairing,
+    );
+}

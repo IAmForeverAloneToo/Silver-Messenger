@@ -766,6 +766,9 @@ first.
 | `addr_create` | `addr`, `key` | Register the mailbox address `addr`, read with the fetch key whose public half is `key` (7.6). Anonymous connections only. |
 | `subscribe` | `host`, `addrs` (a list of `{addr, sig}`) | Read these addresses on this connection (7.6); at most 256 a frame. Anonymous connections only. |
 | `addr_delete` | `host`, `addr`, `sig` | Delete an address and everything queued at it (7.6). Anonymous connections only. |
+| `pair_open` | | Ask for a nameplate to pair by short code (7.7). Only as the first frame of a connection that never logs in, on a relay advertising `pairing`. |
+| `pair_join` | `nameplate` | Join the pairing at `nameplate` (7.7). First frame only, as for `pair_open`. |
+| `pair_msg` | `data` (b64) | A message for the other side of the connection's pairing (7.7), at most 4096 bytes and 4 per side. |
 | `ping` | | |
 
 ### Relay → client
@@ -795,6 +798,8 @@ first.
 | `addr_ok` | `addr` | Answers `addr_create` or `addr_delete`: done (7.6). |
 | `addr_rejected` | `addr`, `code`, `message` | Answers an `addr_create`, an `addr_delete` or one entry of a `subscribe` that was refused: `exists`, `not_found`, `bad_signature`, `rate_limited`, `storage_full`, `forbidden` (7.6). |
 | `subscribed` | `count` | Answers `subscribe`, after an `addr_rejected` for each entry refused: how many of its addresses the connection now reads (7.6). |
+| `pair_opened` | `nameplate`, `session` (b64, 16 bytes) | Answers `pair_open` with the nameplate handed out, and `pair_join` once the join took (7.7). |
+| `pair_data` | `data` (b64) | A `pair_msg` from the other side of the pairing, as it was sent (7.7). |
 | `pong` | | |
 | `error` | `code`, `message` | Answers a frame other than `send`, `blob_put`, `blob_get`, `group_create`, `group_commit`, `group_post`, `group_fetch`, `addr_create` and `addr_delete`, or reports a broken connection state; a `group_post` whose `id` is not 1 to 64 printable ASCII characters is answered `error` `malformed`, since its own answer would echo the id. |
 
@@ -891,6 +896,7 @@ be linked through a resumed session.
 | `groups` | The relay keeps MLS key packages on deposit and hands them out (`key_packages`, `key_package`) and runs the group epoch sequencer (`group_create`, `group_commit`), section 13. Absent on relays before 0.9.0; clients then show groups as unavailable on that relay. |
 | `addresses` | The relay keeps mailbox addresses (7.6): `addr_create`, `subscribe` and `addr_delete` on the anonymous connection, and envelopes to an address queued at it. Offered only with `anonymous_send`; absent on older relays and on one whose operator turned addresses off. |
 | `group_mailbox` | The relay keeps one mailbox per group (13.11): `group_post` and `group_fetch`, the `mailbox` field of `group_create` and `group_commit`, and a commit's `data` appended in the step that moves the sequencer. Offered only with `groups`; absent on older relays and on one whose operator turned group mailboxes off. |
+| `pairing` | The relay hands out nameplates for pairing by short code and passes the exchange between the two sides (7.7), in memory only. Offered only with `anonymous_send`; absent on older relays and on one whose operator turned pairing off. |
 | `devices` | The relay keeps the device list and the device certificate in bundles, verifies a device's claim on `publish`, answers `revoke_device` and cuts a revoked device off, and attaches the linked devices' bundles and the device revocations to `lookup_result` (section 14). Absent on relays before 0.9.0, which drop the device fields of a bundle; clients then link no devices. |
 
 A relay without the field is a v1 relay: it stores bundles as v1 (dropping
@@ -971,6 +977,11 @@ its hourly registrations, so it cannot be guessed at frame speed.
   per connection, and `group_fetch` frames 256 at once and then four a
   second per connection (`group_fetch_rejected` `rate_limited` beyond
   either).
+* **Pairing** (7.7): 30 `pair_open` and `pair_join` together an hour
+  per client address, each join being one guess at a code; 1000
+  nameplates open at once (`storage_full` beyond it); a nameplate lives
+  ten minutes at most; 4 `pair_msg` of at most 4096 bytes per side
+  (`rate_limited` and `too_large` beyond them).
 * **Devices** (section 14): at most 8 linked devices per account; a
   device registers as an identity, against the address's 20
   registrations an hour and the cap on identities; a `revoke_device`
@@ -1080,6 +1091,108 @@ each is answered `error` `forbidden`):
 the address's own quota (7.4), and counts as using it; one whose `to` is
 neither an address nor an identity with a bundle is refused `not_found`,
 as before, and so is one to a deleted address.
+
+### 7.7 Pairing by short code
+
+A relay advertising `pairing` lets two people add each other by a short
+code read from one to the other, such as `417-maple-walnut`, instead of
+copying a 44-character id. One side asks the relay for a nameplate, a
+small number, and draws two words; the other types the three. The two
+then run a password-authenticated key exchange (CPace) on the code
+through the relay, so the relay, which sees the nameplate but never the
+words, learns nothing it could test guesses against offline, and each
+guess at the words costs a live join that the relay allows once per
+nameplate.
+
+**The code** is the nameplate in decimal (1 to 999 999), then two words
+of the 2,048-word list in `crates/silver-protocol/src/words/english.txt`
+(the BIP-39 English list), joined by `-`: 22 bits of secret. A reader
+takes dashes, spaces or commas between the parts, any case, and a word
+as its first four letters or more, which no two words share; it writes
+the code back in the canonical form above, and that form is the
+password.
+
+**Frames.** On a connection that never logs in and carries nothing
+else, the first frame is `pair_open` or `pair_join`; any other frame on
+it but `pair_msg` and `ping` is answered `error` `malformed`.
+
+* `pair_open` is answered `pair_opened` with the smallest nameplate not
+  in use and a fresh 16-byte `session`; or `error` `rate_limited` or
+  `storage_full` (7.4).
+* `pair_join` with a nameplate that is open and not yet joined is
+  answered `pair_opened` with the same nameplate and session. One the
+  relay does not hold is answered `error` `not_found`; one already
+  joined, `error` `exists`, whatever code the joiner had in mind. The
+  first join takes the nameplate, right or wrong.
+* `pair_msg` is passed to the other side as `pair_data`, unread; before
+  anyone has joined it is answered `error` `not_found`.
+* When either side's connection ends, or ten minutes after `pair_open`,
+  the relay forgets the pairing and tells a side still connected
+  `error` `not_found` before closing it. Nothing of a pairing is stored
+  or logged.
+
+**The exchange** is CPace as draft-irtf-cfrg-cpace-21 defines it, in
+its ristretto255 and SHA-512 suite with the string utilities of its
+appendix A, the opener as the initiator and the joiner as the
+responder, and:
+
+```text
+PRS = the code in canonical form, as bytes
+CI  = lv_cat("silver-messenger/v1/pairing", "opener", "joiner", host)
+sid = the 16-byte session from pair_opened
+ADa = "opener", ADb = "joiner"
+```
+
+`lv_cat` is the draft's: each part preceded by its length in LEB128.
+`host` is the relay's host as the client reached it, normalised as for
+the bound login (7.1), so both sides must reach the relay by the same
+name. Each side draws its scalar as the draft
+recommends, computes its point `Y`, and refuses the other's point when
+it does not decode or `K` is the neutral element. Both arrive at
+`ISK` and the draft's `sid_output` over the initiator-responder
+transcript, and derive
+
+```text
+keys = HKDF-SHA512(salt = none, ikm = ISK,
+         info = "silver-messenger/v1/pairing-keys", 128 bytes)
+confirm_opener = keys[0..32]    confirm_joiner = keys[32..64]
+seal_opener    = keys[64..96]   seal_joiner    = keys[96..128]
+confirmation_X = HMAC-SHA512(confirm_X, AD_X || sid_output)[0..32]
+```
+
+**Messages.** Each `pair_msg` carries one byte of kind and its body:
+`0x01` a point (32 bytes), `0x02` a confirmation (32 bytes), `0x03` a
+sealed offer (at most 3088 bytes). In order:
+
+1. the joiner sends its point;
+2. the opener sends its point, then its confirmation;
+3. the joiner checks the opener's confirmation, sends its own whether or
+   not it matched, and, if it did, its offer;
+4. the opener checks the joiner's confirmation and opens its offer, then
+   sends its own offer.
+
+A confirmation that does not match ends the exchange on that side and
+tells the person the code did not match: someone typed it wrong, or
+someone else joined first with a guess. Neither side sends an offer
+before it has a matching confirmation, so a wrong guess learns no id.
+
+**An offer** is a JSON object, at most 3072 bytes, sealed with
+ChaCha20-Poly1305 under the sender's seal key, nonce all zero (each key
+seals once), associated data `sid_output`:
+
+| Field | Meaning |
+| --- | --- |
+| `account` | The id to add. |
+| `relay` | The relay the sender uses, at most 256 bytes. |
+| `name`? | A name the sender suggests for themself, at most 64 bytes; the receiver filters it as an alias and may ignore it. |
+| `device`? | For a linked device: its certificate (section 14), counter-signed. |
+| `signature` | `sign("silver-messenger/v1/pairing-offer", sid_output \|\| role \|\| account \|\| lv_cat(relay, name or "", the device certificate's encoding or ""))` by the account's key, or by the device's when `device` is present; `role` is one byte, 0 for the opener and 1 for the joiner. |
+
+The receiver checks the signature, and for a device that the
+certificate verifies as presented and names `account`. It then adds the
+account as it would from an id (section 8): it looks the bundle up on
+its own relay and pins it. `docs/vectors/pairing.json` gives every value
+of a whole exchange.
 
 ## 8. Client behaviour that affects interoperability
 

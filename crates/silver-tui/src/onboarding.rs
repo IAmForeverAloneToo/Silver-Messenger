@@ -1,7 +1,8 @@
 //! The first launch: a walk through everything a new installation needs,
 //! before the interface opens, instead of a handful of command-line flags
-//! to find afterwards. How it looks; a new identity or this computer
-//! linked to one kept elsewhere; the relay and a proxy; how the data is
+//! to find afterwards. How it looks; a new identity, this computer
+//! linked to one kept elsewhere, or one restored from a backup; the relay
+//! and a proxy; how the data is
 //! protected at rest (a security key, a passphrase, the key store or
 //! nothing); receipts, cover traffic and the idle lock; notifications; and
 //! a first backup. Nothing is written until the last screen says so.
@@ -63,10 +64,20 @@ pub struct Answers {
     pub lock_after: u64,
     pub update_check: bool,
     pub notify: NotifyMode,
+    /// One backup file now, under a passphrase chosen here.
     pub backup: bool,
     pub backup_path: String,
     pub backup_secret: Zeroizing<String>,
     pub backup_secret_again: Zeroizing<String>,
+    /// Backups kept in a folder, daily, under recovery words drawn here
+    /// (`docs/design/onboarding.md` section 3).
+    pub backup_folder: bool,
+    pub backup_dir: String,
+    pub backup_words: Zeroizing<String>,
+    /// Restore an identity from a backup instead of making one.
+    pub restore: bool,
+    pub restore_path: String,
+    pub restore_secret: Zeroizing<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +145,12 @@ impl Answers {
             backup_path: String::new(),
             backup_secret: Zeroizing::default(),
             backup_secret_again: Zeroizing::default(),
+            backup_folder: false,
+            backup_dir: String::new(),
+            backup_words: Zeroizing::default(),
+            restore: false,
+            restore_path: String::new(),
+            restore_secret: Zeroizing::default(),
         }
     }
 
@@ -170,6 +187,9 @@ enum F {
     BackupPath,
     BackupSecret,
     BackupSecretAgain,
+    BackupDir,
+    RestorePath,
+    RestoreSecret,
 }
 
 /// What kind of answer a question takes, with its value now.
@@ -194,6 +214,24 @@ const STEPS: [&str; 8] = [
 const REVIEW: usize = STEPS.len() - 1;
 
 fn intro(step: usize, a: &Answers) -> Vec<String> {
+    if a.restore && matches!(step, 2 | 4 | 5 | 6) {
+        let line = match step {
+            6 => "Once you are in, /backup setup <folder> keeps backups up to date again.",
+            _ => "This comes from the backup, as it was set there; anything can be changed later.",
+        };
+        return vec![line.to_owned()];
+    }
+    if step == 6 && a.backup_folder && !a.link {
+        return vec![
+            "A backup holds your identity and contacts; with it, a lost or broken computer \
+             costs nothing. Keep it somewhere else."
+                .to_owned(),
+            "Your recovery words, which open these backups and nothing else. Write them down \
+             on paper now; they are not shown again after this screen:"
+                .to_owned(),
+            format!("    {}", a.backup_words.as_str()),
+        ];
+    }
     let lines: &[&str] = match step {
         0 => &[
             "Welcome to Silver Messenger: end-to-end encrypted messages through a relay that \
@@ -237,7 +275,11 @@ fn fields(step: usize, a: &Answers, ctx: &Context) -> Vec<F> {
             if a.link {
                 out.push(F::DeviceName);
             }
+            if a.restore {
+                out.extend([F::RestorePath, F::RestoreSecret]);
+            }
         }
+        2 | 4 | 5 | 6 if a.restore => {}
         2 => {
             out.extend([F::Relay, F::Proxy]);
             if a.proxy == ProxyChoice::Other {
@@ -266,6 +308,9 @@ fn fields(step: usize, a: &Answers, ctx: &Context) -> Vec<F> {
         5 => out.push(F::Notify),
         6 if !a.link => {
             out.push(F::Backup);
+            if a.backup_folder {
+                out.push(F::BackupDir);
+            }
             if a.backup {
                 out.extend([F::BackupPath, F::BackupSecret, F::BackupSecretAgain]);
             }
@@ -341,6 +386,9 @@ impl F {
             F::BackupPath => "Backup file",
             F::BackupSecret => "Backup passphrase",
             F::BackupSecretAgain => "Repeat it",
+            F::BackupDir => "Backup folder",
+            F::RestorePath => "Backup file",
+            F::RestoreSecret => "Its words or passphrase",
         }
     }
 
@@ -378,8 +426,13 @@ impl F {
                         "Shows a link and a QR code for /devices link on the computer that \
                          holds your identity.",
                     ),
+                    (
+                        "Restore from a backup",
+                        "Your identity, contacts and settings from a backup file, under its \
+                         recovery words or passphrase.",
+                    ),
                 ],
-                usize::from(a.link),
+                if a.restore { 2 } else { usize::from(a.link) },
             ),
             F::DeviceName => Kind::Text(
                 a.device_name.clone(),
@@ -480,14 +533,37 @@ impl F {
             ),
             F::Backup => Kind::Choice(
                 vec![
-                    ("Not now", "--export-backup writes one any time."),
                     (
-                        "Write one now",
+                        "Not now",
+                        "/backup setup in the client starts them any time.",
+                    ),
+                    (
+                        "Keep backups in a folder",
+                        "One now and one a day, the newest three kept, under twelve recovery \
+                         words shown here: nobody can guess them.",
+                    ),
+                    (
+                        "One file now",
                         "To a file you choose, under a passphrase of its own.",
                     ),
                 ],
-                usize::from(a.backup),
+                if a.backup_folder {
+                    1
+                } else if a.backup {
+                    2
+                } else {
+                    0
+                },
             ),
+            F::BackupDir => Kind::Text(
+                a.backup_dir.clone(),
+                "A folder outside the data directory, best on another disk or one that syncs.",
+            ),
+            F::RestorePath => Kind::Text(
+                a.restore_path.clone(),
+                "The backup file to restore, as --export-backup or /backup wrote it.",
+            ),
+            F::RestoreSecret => Kind::Secret(a.restore_secret.chars().count()),
             F::BackupPath => Kind::Text(
                 a.backup_path.clone(),
                 "A file that does not exist yet, best on another disk.",
@@ -502,7 +578,10 @@ impl F {
         match self {
             F::Theme => a.theme = THEMES[i % THEMES.len()],
             F::Marks => a.ascii = i == 1,
-            F::Start => a.link = i == 1,
+            F::Start => {
+                a.link = i % 3 == 1;
+                a.restore = i % 3 == 2;
+            }
             F::Proxy => {
                 a.proxy = [ProxyChoice::None, ProxyChoice::Tor, ProxyChoice::Other][i % 3];
             }
@@ -517,7 +596,13 @@ impl F {
             }
             F::LockAfter => a.lock_after = LOCK_CHOICES[i % LOCK_CHOICES.len()],
             F::Notify => a.notify = NOTIFY[i % NOTIFY.len()],
-            F::Backup => a.backup = i == 1,
+            F::Backup => {
+                a.backup_folder = i % 3 == 1;
+                a.backup = i % 3 == 2;
+                if a.backup_folder && a.backup_words.is_empty() {
+                    a.backup_words = silver_client::new_recovery_words();
+                }
+            }
             _ => {}
         }
     }
@@ -545,6 +630,9 @@ impl F {
             F::SecretAgain => &mut a.secret_again,
             F::BackupSecret => &mut a.backup_secret,
             F::BackupSecretAgain => &mut a.backup_secret_again,
+            F::BackupDir => &mut a.backup_dir,
+            F::RestorePath => &mut a.restore_path,
+            F::RestoreSecret => &mut a.restore_secret,
             _ => return None,
         })
     }
@@ -555,6 +643,25 @@ fn check(step: usize, a: &Answers) -> Result<(), String> {
     match step {
         1 if a.link && a.device_name.chars().count() > 32 => {
             Err("The device's name is longer than 32 characters.".into())
+        }
+        1 if a.restore => {
+            let path = crate::commands::expand_home(&a.restore_path);
+            if a.restore_path.trim().is_empty() {
+                return Err("Which backup file should be restored?".into());
+            }
+            if !path.is_file() {
+                return Err(format!("There is no file {}.", path.display()));
+            }
+            if a.restore_secret.is_empty() {
+                return Err("Type the backup's recovery words or passphrase.".into());
+            }
+            match silver_client::read_backup(&path, &a.restore_secret) {
+                Ok(_) => Ok(()),
+                Err(silver_client::VaultError::WrongPassphrase) => {
+                    Err("Those words or that passphrase do not open this backup.".into())
+                }
+                Err(e) => Err(format!("{e:#}")),
+            }
         }
         2 => {
             let relay = a.relay.trim();
@@ -588,7 +695,13 @@ fn check(step: usize, a: &Answers) -> Result<(), String> {
             }
             Ok(())
         }
-        6 if a.backup && !a.link => {
+        6 if a.backup_folder && !a.link && !a.restore => {
+            if a.backup_dir.trim().is_empty() {
+                return Err("Which folder should the backups go to?".into());
+            }
+            Ok(())
+        }
+        6 if a.backup && !a.link && !a.restore => {
             let path = PathBuf::from(a.backup_path.trim());
             if a.backup_path.trim().is_empty() {
                 return Err("Which file should the backup go to?".into());
@@ -629,10 +742,27 @@ fn summary(a: &Answers) -> Vec<(String, String)> {
             "This computer".into(),
             if a.link {
                 "linked to an identity you have".into()
+            } else if a.restore {
+                format!("restored from {}", a.restore_path.trim())
             } else {
                 "a new identity".into()
             },
         ),
+    ];
+    if a.restore {
+        out.push(("Relay and settings".into(), "from the backup".into()));
+        out.push((
+            "Unlock with".into(),
+            match a.guard {
+                Guard::SecurityKey => format!("a security key ({})", a.key_name.trim()),
+                Guard::Passphrase => "a passphrase".into(),
+                Guard::Keystore => "this computer's key store".into(),
+                Guard::Nothing => "nothing: plain files".into(),
+            },
+        ));
+        return out;
+    }
+    out.extend([
         ("Relay".into(), a.relay.trim().to_owned()),
         (
             "Proxy".into(),
@@ -642,7 +772,7 @@ fn summary(a: &Answers) -> Vec<(String, String)> {
                 ProxyChoice::Other => a.proxy_url.trim().to_owned(),
             },
         ),
-    ];
+    ]);
     if !a.pin.trim().is_empty() {
         out.push(("Pin".into(), a.pin.trim().to_owned()));
     }
@@ -681,7 +811,12 @@ fn summary(a: &Answers) -> Vec<(String, String)> {
     if !a.link {
         out.push((
             "Backup".into(),
-            if a.backup {
+            if a.backup_folder {
+                format!(
+                    "daily into {}, under the recovery words shown",
+                    a.backup_dir.trim()
+                )
+            } else if a.backup {
                 a.backup_path.trim().to_owned()
             } else {
                 "not now".into()
@@ -731,6 +866,8 @@ pub struct Outcome {
     /// Link this computer to an identity kept elsewhere, under this name
     /// (`None`: the other device names it).
     pub link: Option<Option<String>>,
+    /// What to say once the client is open, after a restore.
+    pub notes: Vec<String>,
 }
 
 /// Something that went wrong setting up, and the step to go back to.
@@ -780,12 +917,33 @@ fn apply(
         Guard::Keystore => store.protect_with_keystore().map_err(fail(3))?,
         Guard::Nothing => {}
     }
+    if a.restore {
+        return restore(a, store).map_err(fail(1));
+    }
     let config = store
         .load_config()
         .and_then(|c| configure(a, c))
         .map_err(fail(2))?;
     store.save_config(&config).map_err(fail(2))?;
     store.load_or_create_identity().map_err(fail(1))?;
+    if a.backup_folder && !a.link {
+        let plan = silver_client::BackupKey::derive(&a.backup_words)
+            .map(|key| silver_client::BackupPlan {
+                folder: crate::commands::expand_home(&a.backup_dir),
+                every: silver_client::backup::Every::Day,
+                history: false,
+                key,
+            })
+            .map_err(fail(6))?;
+        let (path, _) = silver_client::write_planned_backup(store, &plan)
+            .context("writing the backup")
+            .map_err(fail(6))?;
+        let mut config = store.load_config().map_err(fail(6))?;
+        config.backup = Some(plan);
+        config.last_backup_ms = Some(silver_protocol::now_ms());
+        config.last_backup_path = Some(path);
+        store.save_config(&config).map_err(fail(6))?;
+    }
     if a.backup && !a.link {
         silver_client::export_backup(
             store,
@@ -800,7 +958,45 @@ fn apply(
         let name = a.device_name.trim();
         (!name.is_empty()).then(|| name.to_owned())
     });
-    Ok(Outcome { link })
+    Ok(Outcome {
+        link,
+        notes: Vec::new(),
+    })
+}
+
+/// The identity, contacts and settings from the backup the answers name,
+/// into a directory already protected as they say. What was asked here
+/// (how it looks) stands over what the backup says.
+fn restore(a: &Answers, store: &mut Store) -> anyhow::Result<Outcome> {
+    let path = crate::commands::expand_home(&a.restore_path);
+    let payload = silver_client::read_backup(&path, &a.restore_secret)?;
+    let groups = payload.groups.clone();
+    let lines = silver_client::import_backup(store, payload, false)?;
+    let mut config = store.load_config()?;
+    config.theme = a.theme.as_str().into();
+    config.marks = if a.ascii { "ascii" } else { "auto" }.into();
+    config.reader = a.reader;
+    if config.relay_url.is_none() {
+        config.relay_url = Some(a.relay.trim().to_owned());
+    }
+    if a.guard == Guard::Nothing {
+        config.os_keystore = false;
+    }
+    if !a.locks() {
+        config.lock_after_minutes = 0;
+    }
+    store.save_config(&config)?;
+    let mut notes = vec![format!(
+        "Restored from {}{}.",
+        path.display(),
+        if lines > 0 {
+            format!(", with {lines} line(s) of history")
+        } else {
+            String::new()
+        }
+    )];
+    notes.extend(crate::restore_notes(&groups, &store.load_contacts()?));
+    Ok(Outcome { link: None, notes })
 }
 
 /// Whether this start should ask: a new directory, at a terminal, and
@@ -1767,6 +1963,97 @@ mod tests {
         assert_eq!(
             again.load_config().unwrap().relay_url.as_deref(),
             Some("wss://relay.example/ws")
+        );
+    }
+
+    #[test]
+    fn a_folder_of_backups_opens_with_the_words_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut store = Store::open(&data).unwrap();
+        let mut a = Answers::new(&ctx());
+        a.guard = Guard::Nothing;
+        F::Backup.choose(&mut a, &ctx(), 1);
+        assert!(a.backup_folder && !a.backup);
+        assert_eq!(a.backup_words.split(' ').count(), 12);
+        assert!(
+            intro(6, &a)
+                .iter()
+                .any(|l| l.contains(a.backup_words.as_str()))
+        );
+        assert_eq!(fields(6, &a, &ctx()), [F::Backup, F::BackupDir]);
+        assert!(check(6, &a).is_err(), "no folder");
+        let folder = dir.path().join("backups");
+        a.backup_dir = folder.to_string_lossy().into_owned();
+        assert!(check(6, &a).is_ok());
+        let mut auth = || -> anyhow::Result<Box<dyn silver_key::Authenticator>> {
+            unreachable!("no security key was chosen")
+        };
+        apply(&a, &mut store, &mut auth, &mut || {}).ok().unwrap();
+        let config = store.load_config().unwrap();
+        let written = config.last_backup_path.clone().unwrap();
+        assert!(written.starts_with(&folder));
+        assert!(config.backup.is_some());
+        let payload = silver_client::read_backup(&written, &a.backup_words).unwrap();
+        assert_eq!(
+            silver_protocol::Identity::from_secrets(&payload.identity).user_id(),
+            store.load_or_create_identity().unwrap().0.user_id()
+        );
+    }
+
+    #[test]
+    fn restoring_brings_the_identity_back_under_new_protection() {
+        // A first installation, backed up under recovery words.
+        let dir = tempfile::tempdir().unwrap();
+        let old = Store::open(dir.path().join("old")).unwrap();
+        let (identity, _) = old.load_or_create_identity().unwrap();
+        let mut config = old.load_config().unwrap();
+        config.relay_url = Some("wss://elsewhere.example/ws".into());
+        old.save_config(&config).unwrap();
+        let words = silver_client::new_recovery_words();
+        let file = dir.path().join("old.backup");
+        silver_client::export_backup(&old, &file, &words, false).unwrap();
+
+        let mut store = Store::open(dir.path().join("new")).unwrap();
+        let mut a = Answers::new(&ctx());
+        F::Start.choose(&mut a, &ctx(), 2);
+        assert!(a.restore && !a.link);
+        assert_eq!(
+            fields(1, &a, &ctx()),
+            [F::Start, F::RestorePath, F::RestoreSecret]
+        );
+        assert!(
+            fields(2, &a, &ctx()).is_empty(),
+            "the relay is the backup's"
+        );
+        assert!(fields(6, &a, &ctx()).is_empty());
+        a.restore_path = file.to_string_lossy().into_owned();
+        *a.restore_secret = "not the words".into();
+        assert!(check(1, &a).is_err(), "wrong words do not pass");
+        *a.restore_secret = words.to_ascii_uppercase();
+        assert!(check(1, &a).is_ok());
+        a.guard = Guard::Passphrase;
+        *a.secret = "new pass".into();
+        *a.secret_again = "new pass".into();
+        let mut auth = || -> anyhow::Result<Box<dyn silver_key::Authenticator>> {
+            unreachable!("no security key was chosen")
+        };
+        let outcome = apply(&a, &mut store, &mut auth, &mut || {}).ok().unwrap();
+        assert!(outcome.link.is_none());
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .any(|n| n.contains("stop it and erase it"))
+        );
+        assert!(store.has_passphrase());
+        assert_eq!(
+            store.load_or_create_identity().unwrap().0.user_id(),
+            identity.user_id()
+        );
+        assert_eq!(
+            store.load_config().unwrap().relay_url.as_deref(),
+            Some("wss://elsewhere.example/ws")
         );
     }
 

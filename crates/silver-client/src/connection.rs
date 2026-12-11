@@ -639,6 +639,8 @@ pub struct Client {
     /// Twins of envelopes sealed to addresses, by envelope id, until
     /// they are queued together.
     fallbacks: Fallbacks,
+    /// How a pairing by short code reaches the relay.
+    pairing: Arc<crate::pairing::Route>,
 }
 
 type Fallbacks = Arc<Mutex<HashMap<String, Envelope>>>;
@@ -864,6 +866,11 @@ impl Client {
             addresses: options.addresses.clone(),
             reads_addresses: options.addresses.is_some() && !options.submit_authenticated,
             fallbacks: Arc::new(Mutex::new(HashMap::new())),
+            pairing: Arc::new(crate::pairing::Route {
+                relay_url: relay_url.clone(),
+                connector: connectors.anonymous.clone(),
+                proxy: proxy.clone(),
+            }),
         };
         // The task's handle must not keep the task alive: a front end that
         // drops every handle ends it.
@@ -899,6 +906,27 @@ impl Client {
             ev_tx,
         ));
         Ok((client, ev_rx))
+    }
+
+    /// Whether the relay pairs by short code (`docs/PROTOCOL.md` section
+    /// 7.7), as it said on the last login.
+    pub fn can_pair(&self) -> bool {
+        lock(&self.relay_features)
+            .iter()
+            .any(|f| f == silver_protocol::wire::feature::PAIRING)
+    }
+
+    /// Start pairing by short code on a connection of its own: open a
+    /// nameplate and show a code, or join with one. `offer` is what this
+    /// side tells the other once the code matched; it is signed with this
+    /// device's key. Events arrive on the receiver, which ends the
+    /// pairing when dropped.
+    pub fn pair(
+        &self,
+        start: crate::pairing::PairStart,
+        offer: silver_protocol::pairing::Offer,
+    ) -> mpsc::Receiver<crate::pairing::PairEvent> {
+        crate::pairing::spawn((*self.pairing).clone(), self.identity.clone(), start, offer)
     }
 
     /// This device's view of its account's devices, when it keeps one.
@@ -3522,7 +3550,11 @@ async fn session(
                             expecting.push_back(Expect::Publish(None));
                         }
                     }
-                    ServerFrame::Pong => {}
+                    // Pairing happens on a connection of its own; the
+                    // relay never sends these here.
+                    ServerFrame::Pong
+                    | ServerFrame::PairOpened { .. }
+                    | ServerFrame::PairData { .. } => {}
                     ServerFrame::KeyPackageStatus { remaining, consumed } => {
                         if let Some(reply) = deposits.pop_front() {
                             let _ = reply.send(Ok(KeyPackageStatus {
@@ -4927,7 +4959,7 @@ fn is_contact(setup: &Setup, account: &UserId) -> bool {
         .is_some_and(|keys| lock(keys).contains_key(account))
 }
 
-type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type WsSink = futures_util::stream::SplitSink<Ws, WsMessage>;
 
 /// Connect to a `wss://` relay once and report the pin of the key it

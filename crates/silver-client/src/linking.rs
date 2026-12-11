@@ -355,7 +355,14 @@ impl SnapshotContact {
         let mut contact = Contact::new(self.user);
         contact.alias = self.alias;
         contact.bundle = self.bundle;
-        contact.verified = self.verified;
+        if self.verified {
+            // The device that sent the snapshot said so; when, it did not.
+            contact.mark_verified(
+                crate::store::VerifiedHow::Synced,
+                silver_protocol::now_ms(),
+                None,
+            );
+        }
         contact.auto_files = self.auto_files;
         contact.revoked = self.revoked;
         contact.caps = self.caps;
