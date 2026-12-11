@@ -114,10 +114,13 @@ Can:
   from addresses and timing. A client on a relay that offers no anonymous
   submission, or one started with `--submit-authenticated`, submits on
   its authenticated connection, where the pairing is exact. A client that
-  goes through Tor (`--proxy socks5://127.0.0.1:9050`) gives each
+  goes through Tor (the built-in Tor with `--tor`, or `--proxy
+  socks5://127.0.0.1:9050`) gives each
   connection its own circuit, so the two connections arrive from
   different exit addresses and the address tells the relay nothing;
-  timing still does.
+  timing still does. The built-in Tor also holds the anonymous
+  connection back by a random 2 to 20 seconds each time it opens it, so
+  the two connections do not open in the same instant.
 - Learn less from timing between two contacts who both turned cover
   traffic on (`/cover on`, protocol section 4.6), while both clients run:
   meaningless messages go between them at random moments whether or not
@@ -352,7 +355,17 @@ Cannot:
 - Through Tor, an observer near the client sees Tor traffic and nothing
   about the relay; the relay's operator and anyone near the relay see Tor
   exit addresses. A relay published as an onion service has no public
-  address at all, and its traffic never leaves the Tor network.
+  address at all, and its traffic never leaves the Tor network. Every
+  connection the client makes goes one way, through the built-in Tor,
+  the proxy, or directly, chosen once at start: with the built-in Tor on,
+  a Tor that cannot start or cannot reach the network leaves the client
+  connected to nothing rather than to the relay directly, and the
+  release check and `silver update` wait for Tor like the relay
+  connection does. An `.onion` relay is refused unless the client goes
+  through Tor, so its name never reaches the system's resolver. On a
+  network that blocks Tor, bridges and a pluggable transport the person
+  installs hide that Tor is in use, to the extent the transport does;
+  a plain bridge only changes which address is blocked.
 - Certificate revocation is not checked (no OCSP or CRL); a
   revoked-but-unexpired certificate in the wrong hands is caught only by a
   pin.
@@ -687,6 +700,16 @@ With the data directory alone:
   takes the access rules it inherits, which under a user profile keep
   other unprivileged users out and, for a `--data-dir` placed somewhere
   world-writable, do not.
+- The built-in Tor keeps its own state in `tor/` in the data directory:
+  Tor's directory cache and the guard relays it settled on, kept so the
+  next start is quick and uses the same guards, as Tor does. It is
+  outside the data key and not in backups (the setting and its bridges
+  are, with the other settings), and an unlink's erase keeps it as it
+  keeps the settings; owner-only on Unix like the rest. Whoever
+  reads the directory learns from it that this computer used Tor and
+  which guards it uses; the relay and the contacts are in the files the
+  data key protects. Deleting the folder costs a slower next start and
+  new guards.
 - Received files in `downloads/` are saved as ordinary files so other
   programs can open them, unless `/files encrypt on` was chosen, which
   writes them under the data key like the rest, in a shape of their own
@@ -1098,8 +1121,9 @@ independent rebuild is the answer to that.
   mutual (`/cover on`), sends meaningless messages at random intervals
   (30 seconds to three minutes) to contacts who do the same, for ten
   minutes after each message from them, so two running clients cover each
-  other while both are around. Both connections can go through a SOCKS5
-  proxy such as Tor, one circuit per connection.
+  other while both are around. Both connections can go through Tor, the
+  built-in one (Arti, in the release builds, off until turned on) or a
+  SOCKS5 proxy, one circuit per connection.
 - **Groups**: MLS (RFC 9420) through OpenMLS on the
   `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` suite (X-Wing HPKE,
   AES-128-GCM, SHA-256, Ed25519), each member's leaf signed by its
@@ -1255,6 +1279,27 @@ protection above. What is done about that:
   crate, `proc-macro-error2`, a build-time procedural-macro helper
   reached through the verified cryptography crates under OpenMLS, which
   is not in the binary.
+
+  The release `silver` carries the built-in Tor, Arti 0.49, which adds
+  about two hundred crates to the lock file (the Tor Project's own and
+  what they build on), and
+  the bundled SQLite of Arti's directory cache: compiled into a release
+  whether or not a person turns Tor on, since a choice made at build
+  time is not one a person can make. A build from source leaves it out
+  unless asked (`--features silver-tui/tor`).
+
+  Two advisories come with
+  it and neither reaches it: `rsa` 0.9 (RUSTSEC-2023-0071), whose
+  private-key operations leak through timing, where Arti only verifies
+  RSA signatures; and the SQLite in `libsqlite3-sys` 0.35
+  (RUSTSEC-2026-0459), which mishandles a crafted database and `-wal`
+  pair, where the one database is Arti's own cache in the owner-only
+  `tor/` folder. `deny.toml` and `ci.yml` pass over both by number with
+  those reasons, until Arti moves to `rsa` 0.10 and OpenMLS's optional
+  SQLite store lets `rusqlite` move past 0.37. Two licences come with
+  it too, each allowed for its one crate: the Unlicense of
+  `async_executors` and CC0 of `notify`, both public-domain
+  dedications.
 
   Several dependencies appear in two major versions at once (`curve25519-dalek`,
   `x25519-dalek`, `rand`, `getrandom`, `hkdf`/`hmac`/`sha2`,

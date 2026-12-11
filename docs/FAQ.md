@@ -13,6 +13,7 @@ The questions:
 - [Do I have to run a relay?](#do-i-have-to-run-a-relay)
 - [Can I talk to someone on a different relay?](#can-i-talk-to-someone-on-a-different-relay)
 - [What does the relay see?](#what-does-the-relay-see)
+- [Can I use it over Tor?](#can-i-use-it-over-tor)
 - [How do I know I am talking to the right person?](#how-do-i-know-i-am-talking-to-the-right-person)
 - [Is it secure? What does "secure" mean here?](#is-it-secure-what-does-secure-mean-here)
 - [My encryption key may have been read. What do I do?](#my-encryption-key-may-have-been-read-what-do-i-do)
@@ -65,6 +66,20 @@ messages to people. The relay's operator can refuse to serve you (ban
 your id) and can see that your address talked to the relay at a given
 time; the threat model lists exactly what a relay operator, a network
 observer and the others can and cannot do.
+
+## Can I use it over Tor?
+
+Yes, and it is never on unless you turn it on. The release builds carry
+Tor inside them: `silver --tor` (or "built-in Tor" when the first start
+asks about a proxy) sends everything the client does through it, with
+nothing to install, and `silver --no-tor` turns it off again. With Tor on
+the relay sees a Tor exit's address instead of yours, and nobody on your
+network sees which relay you use. If Tor cannot connect, neither does
+the client: it never quietly goes around Tor. On a network that blocks
+Tor, the README ("Pins and proxies") says how to give it bridges. A Tor
+you already run works too, through `--proxy socks5://127.0.0.1:9050`
+(9150 for Tor Browser). Tor hides where you are, not what the relay
+already cannot read; the threat model says what it changes.
 
 ## How do I know I am talking to the right person?
 

@@ -83,8 +83,21 @@ pub struct Answers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyChoice {
     None,
+    /// The Tor client built into this program, in builds that have it.
+    BuiltInTor,
+    /// Tor's SOCKS port on this computer.
     Tor,
     Other,
+}
+
+/// The routes offered, in order: built-in Tor only where this build has it.
+fn proxy_choices() -> Vec<ProxyChoice> {
+    let mut out = vec![ProxyChoice::None];
+    if silver_client::Tor::BUILT_IN {
+        out.push(ProxyChoice::BuiltInTor);
+    }
+    out.extend([ProxyChoice::Tor, ProxyChoice::Other]);
+    out
 }
 
 /// How the data directory is protected at rest.
@@ -443,21 +456,31 @@ impl F {
                 a.relay.clone(),
                 "wss://host/ws for a relay with TLS; ws:// only for one on this computer.",
             ),
-            F::Proxy => Kind::Choice(
-                vec![
-                    ("None", "Connect directly."),
-                    (
-                        "Tor",
-                        "Through Tor's SOCKS port on this computer (127.0.0.1:9050).",
-                    ),
-                    ("Another proxy", "A SOCKS5 or HTTP proxy of your own."),
-                ],
-                match a.proxy {
-                    ProxyChoice::None => 0,
-                    ProxyChoice::Tor => 1,
-                    ProxyChoice::Other => 2,
-                },
-            ),
+            F::Proxy => {
+                let choices = proxy_choices();
+                let selected = choices.iter().position(|c| *c == a.proxy).unwrap_or(0);
+                Kind::Choice(
+                    choices
+                        .into_iter()
+                        .map(|c| match c {
+                            ProxyChoice::None => ("None", "Connect directly."),
+                            ProxyChoice::BuiltInTor => (
+                                "Built-in Tor",
+                                "Through Tor, built into this program: nothing to install. \
+                                 The first start takes a little longer.",
+                            ),
+                            ProxyChoice::Tor => (
+                                "Tor",
+                                "Through Tor's SOCKS port on this computer (127.0.0.1:9050).",
+                            ),
+                            ProxyChoice::Other => {
+                                ("Another proxy", "A SOCKS5 or HTTP proxy of your own.")
+                            }
+                        })
+                        .collect(),
+                    selected,
+                )
+            }
             F::ProxyUrl => Kind::Text(
                 a.proxy_url.clone(),
                 "socks5h://host:port, or http://user:password@host:port.",
@@ -583,7 +606,8 @@ impl F {
                 a.restore = i % 3 == 2;
             }
             F::Proxy => {
-                a.proxy = [ProxyChoice::None, ProxyChoice::Tor, ProxyChoice::Other][i % 3];
+                let choices = proxy_choices();
+                a.proxy = choices[i % choices.len()];
             }
             F::Guard => {
                 let options = guards(ctx);
@@ -768,6 +792,7 @@ fn summary(a: &Answers) -> Vec<(String, String)> {
             "Proxy".into(),
             match a.proxy {
                 ProxyChoice::None => "none".into(),
+                ProxyChoice::BuiltInTor => "built-in Tor".into(),
                 ProxyChoice::Tor => format!("Tor ({TOR})"),
                 ProxyChoice::Other => a.proxy_url.trim().to_owned(),
             },
@@ -834,8 +859,9 @@ pub fn configure(a: &Answers, mut config: Config) -> anyhow::Result<Config> {
     config.marks = if a.ascii { "ascii" } else { "auto" }.into();
     config.reader = a.reader;
     config.relay_url = Some(a.relay.trim().to_owned());
+    config.tor = a.proxy == ProxyChoice::BuiltInTor;
     config.proxy = match a.proxy {
-        ProxyChoice::None => None,
+        ProxyChoice::None | ProxyChoice::BuiltInTor => None,
         ProxyChoice::Tor => Some(TOR.into()),
         ProxyChoice::Other => {
             Proxy::parse(&a.proxy_url)?;
@@ -1836,6 +1862,27 @@ mod tests {
         assert_eq!(config.relay_pins.len(), 1);
         a.guard = Guard::Nothing;
         assert!(!configure(&a, Config::default()).unwrap().os_keystore);
+        assert!(!config.tor);
+
+        // Built-in Tor is the route on its own: no proxy beside it.
+        a.proxy = ProxyChoice::BuiltInTor;
+        let config = configure(&a, Config::default()).unwrap();
+        assert!(config.tor);
+        assert_eq!(config.proxy, None);
+    }
+
+    #[test]
+    fn built_in_tor_is_offered_only_by_a_build_that_has_it() {
+        assert_eq!(
+            proxy_choices().contains(&ProxyChoice::BuiltInTor),
+            silver_client::Tor::BUILT_IN
+        );
+        assert_eq!(
+            proxy_choices()[0],
+            ProxyChoice::None,
+            "direct stays the first answer"
+        );
+        assert_eq!(Answers::new(&ctx()).proxy, ProxyChoice::None);
     }
 
     #[test]

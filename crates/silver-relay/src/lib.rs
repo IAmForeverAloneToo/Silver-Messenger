@@ -28,10 +28,10 @@ pub mod tls;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -352,6 +352,21 @@ pub struct Policy {
     /// Nameplates open at once, at most; past it `PairOpen` is refused
     /// with `storage_full`.
     pub max_pairings: u32,
+    /// A file of client addresses that many people share, one to a line:
+    /// Tor exits, or `127.0.0.1` behind an onion service. The operator
+    /// fills it (from the Tor Project's exit list by a cron job, say); the
+    /// relay reads it at start and again whenever it changes, and fetches
+    /// nothing itself. None means no address is shared.
+    pub shared_addresses: Option<PathBuf>,
+    /// Open connections one shared address may hold at once. A shared
+    /// address otherwise counts as this many ordinary ones put together:
+    /// its upload, mailbox address and pairing budgets grow in step.
+    pub connections_per_shared_address: u32,
+    /// New identities all shared addresses together may register per
+    /// hour. One budget for all of them, so that moving to another exit
+    /// does not buy a fresh one; an operator who wants a hard gate uses
+    /// the invite token.
+    pub shared_registrations_per_hour: u32,
 }
 
 impl Default for Policy {
@@ -388,6 +403,9 @@ impl Default for Policy {
             group_reads_per_connection: 1024,
             pairings_per_hour: 30,
             max_pairings: 1000,
+            shared_addresses: None,
+            connections_per_shared_address: 256,
+            shared_registrations_per_hour: 20,
         }
     }
 }
@@ -701,19 +719,74 @@ struct AddressState {
 }
 
 impl AddressState {
-    fn new(policy: &Policy) -> Self {
-        Self {
+    fn new(policy: &Policy, shared: bool) -> Self {
+        let mut state = Self {
             connections: 0,
-            registrations: Bucket::per_hour(f64::from(policy.registrations_per_hour)),
-            address_creations: Bucket::per_hour(f64::from(policy.address_creations_per_hour)),
-            pairings: Bucket::per_hour(f64::from(policy.pairings_per_hour)),
-            blob_bytes: Bucket::per_hour(
-                f64::from(policy.blob_mib_per_address_per_hour) * 1024.0 * 1024.0,
-            ),
+            registrations: Bucket::per_hour(0.0),
+            address_creations: Bucket::per_hour(0.0),
+            pairings: Bucket::per_hour(0.0),
+            blob_bytes: Bucket::per_hour(0.0),
             last_seen: Instant::now(),
             spare: Vec::new(),
-        }
+        };
+        state.set_budgets(policy, shared);
+        state
     }
+
+    /// Full hourly budgets for an ordinary address, or for a shared one,
+    /// which counts as as many ordinary addresses as its connection cap
+    /// allows for. A shared address registers on the relay-wide budget
+    /// instead (see [`RelayState::registration_allowed`]), so its own
+    /// stays empty.
+    fn set_budgets(&mut self, policy: &Policy, shared: bool) {
+        let scale = if shared {
+            (f64::from(policy.connections_per_shared_address)
+                / f64::from(policy.connections_per_address.max(1)))
+            .max(1.0)
+        } else {
+            1.0
+        };
+        self.registrations = Bucket::per_hour(if shared {
+            0.0
+        } else {
+            f64::from(policy.registrations_per_hour)
+        });
+        self.address_creations =
+            Bucket::per_hour(f64::from(policy.address_creations_per_hour) * scale);
+        self.pairings = Bucket::per_hour(f64::from(policy.pairings_per_hour) * scale);
+        self.blob_bytes = Bucket::per_hour(
+            f64::from(policy.blob_mib_per_address_per_hour) * 1024.0 * 1024.0 * scale,
+        );
+    }
+}
+
+/// The addresses in [`Policy::shared_addresses`], by [`limit_key`], and
+/// the file's modification time when they were read.
+#[derive(Default)]
+struct SharedAddresses {
+    keys: HashSet<IpAddr>,
+    modified: Option<SystemTime>,
+    /// The modification time of a version that failed to parse, so it is
+    /// reported once rather than every minute until it is fixed.
+    rejected: Option<SystemTime>,
+}
+
+/// Read a shared-address file: one address to a line, `#` starting a
+/// comment, blank lines skipped. Any line that is not an address fails
+/// the whole file, so a typo is reported rather than silently dropped.
+pub fn parse_shared_addresses(text: &str) -> anyhow::Result<HashSet<IpAddr>> {
+    let mut keys = HashSet::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let addr: IpAddr = line
+            .parse()
+            .map_err(|_| anyhow::anyhow!("line {}: {line:?} is not an IP address", n + 1))?;
+        keys.insert(limit_key(addr));
+    }
+    Ok(keys)
 }
 
 /// How often the limits said no; for the hourly summary and for tests.
@@ -732,6 +805,8 @@ struct Counters {
     pairings_opened: AtomicU64,
     pairings_joined: AtomicU64,
     refused_pairings: AtomicU64,
+    refused_shared_connections: AtomicU64,
+    refused_shared_registrations: AtomicU64,
 }
 
 /// A copy of the counters plus what is open right now.
@@ -772,6 +847,15 @@ pub struct CounterSnapshot {
     /// Nameplates open right now.
     #[serde(default)]
     pub open_pairings: usize,
+    /// Addresses on the shared list now, and what was refused to them:
+    /// connections past their own cap, and registrations past the
+    /// relay-wide budget they share. Both are in the totals above too.
+    #[serde(default)]
+    pub shared_addresses: usize,
+    #[serde(default)]
+    pub refused_shared_connections: u64,
+    #[serde(default)]
+    pub refused_shared_registrations: u64,
 }
 
 /// What one sweep of the expiry loop deleted.
@@ -820,6 +904,11 @@ pub struct RelayState {
     /// Which connections read which group mailbox now (section 13.11).
     group_readers: Mutex<HashMap<silver_protocol::GroupId, HashMap<u64, Arc<GroupReader>>>>,
     addresses: Mutex<HashMap<IpAddr, AddressState>>,
+    /// Addresses many people share (Tor exits), with caps of their own.
+    shared: RwLock<SharedAddresses>,
+    /// New identities all shared addresses together may still register
+    /// this hour.
+    shared_registrations: Mutex<Bucket>,
     /// How many one-time prekeys each user has had handed out lately.
     handouts: Mutex<HashMap<UserId, Bucket>>,
     /// Bundle changes each identity may have written into the
@@ -1030,6 +1119,8 @@ impl RelayState {
                 policy.invite_token.clone()
             }
         };
+        let shared_registrations =
+            Bucket::per_hour(f64::from(policy.shared_registrations_per_hour));
         Arc::new(Self {
             store,
             limits,
@@ -1038,6 +1129,8 @@ impl RelayState {
             readers: Mutex::new(Readers::default()),
             group_readers: Mutex::new(HashMap::new()),
             addresses: Mutex::new(HashMap::new()),
+            shared: RwLock::new(SharedAddresses::default()),
+            shared_registrations: Mutex::new(shared_registrations),
             handouts: Mutex::new(HashMap::new()),
             log_entries: Mutex::new(HashMap::new()),
             connections: AtomicU32::new(0),
@@ -1092,10 +1185,12 @@ impl RelayState {
 
     /// Whether `addr` may open or join one more pairing this hour.
     fn pairing_allowed(&self, addr: IpAddr) -> bool {
+        let key = limit_key(addr);
+        let shared = self.is_shared(key);
         let mut addresses = self.addresses();
         let entry = addresses
-            .entry(limit_key(addr))
-            .or_insert_with(|| AddressState::new(&self.policy));
+            .entry(key)
+            .or_insert_with(|| AddressState::new(&self.policy, shared));
         entry.last_seen = Instant::now();
         entry.pairings.try_take()
     }
@@ -1152,14 +1247,20 @@ impl RelayState {
             return Err("the relay has as many connections as it takes; try again shortly");
         }
         let key = limit_key(addr);
+        let shared = self.is_shared(key);
         let mut addresses = self.addresses();
         let entry = addresses
             .entry(key)
-            .or_insert_with(|| AddressState::new(&self.policy));
-        if entry.connections >= self.policy.connections_per_address {
+            .or_insert_with(|| AddressState::new(&self.policy, shared));
+        if entry.connections >= self.connection_cap(shared) {
             self.counters
                 .refused_connections
                 .fetch_add(1, Ordering::Relaxed);
+            if shared {
+                self.counters
+                    .refused_shared_connections
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return Err("too many connections from this address");
         }
         entry.connections += 1;
@@ -1190,35 +1291,126 @@ impl RelayState {
     }
 
     fn return_budget(&self, key: IpAddr, budget: Budget) {
-        let cap = self.policy.connections_per_address.max(1) as usize;
+        let shared = self.is_shared(key);
+        let cap = self.connection_cap(shared).max(1) as usize;
         let mut addresses = self.addresses();
         let entry = addresses
             .entry(key)
-            .or_insert_with(|| AddressState::new(&self.policy));
+            .or_insert_with(|| AddressState::new(&self.policy, shared));
         entry.last_seen = Instant::now();
         if entry.spare.len() < cap {
             entry.spare.push(budget);
         }
     }
 
-    /// Whether `addr` may register one more new identity this hour.
+    /// Whether `addr` may register one more new identity this hour. A
+    /// shared address spends the relay-wide budget for shared addresses:
+    /// per address, everyone behind an exit would share twenty an hour
+    /// and one person could spend them all, and moving to another exit
+    /// would buy a fresh twenty.
     fn registration_allowed(&self, addr: IpAddr) -> bool {
+        let key = limit_key(addr);
+        let shared = self.is_shared(key);
         let mut addresses = self.addresses();
         let entry = addresses
-            .entry(limit_key(addr))
-            .or_insert_with(|| AddressState::new(&self.policy));
+            .entry(key)
+            .or_insert_with(|| AddressState::new(&self.policy, shared));
         entry.last_seen = Instant::now();
-        entry.registrations.try_take()
+        if !shared {
+            return entry.registrations.try_take();
+        }
+        drop(addresses);
+        let allowed = self
+            .shared_registrations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_take();
+        if !allowed {
+            self.counters
+                .refused_shared_registrations
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        allowed
     }
 
     /// Whether `addr` may upload `bytes` more this hour.
     fn upload_allowed(&self, addr: IpAddr, bytes: usize) -> bool {
+        let key = limit_key(addr);
+        let shared = self.is_shared(key);
         let mut addresses = self.addresses();
         let entry = addresses
-            .entry(limit_key(addr))
-            .or_insert_with(|| AddressState::new(&self.policy));
+            .entry(key)
+            .or_insert_with(|| AddressState::new(&self.policy, shared));
         entry.last_seen = Instant::now();
         entry.blob_bytes.try_take_n(bytes as f64)
+    }
+
+    fn shared(&self) -> std::sync::RwLockReadGuard<'_, SharedAddresses> {
+        self.shared.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `key` (a [`limit_key`]) is on the shared-address list.
+    fn is_shared(&self, key: IpAddr) -> bool {
+        self.shared().keys.contains(&key)
+    }
+
+    /// Open connections one address may hold.
+    fn connection_cap(&self, shared: bool) -> u32 {
+        if shared {
+            self.policy.connections_per_shared_address
+        } else {
+            self.policy.connections_per_address
+        }
+    }
+
+    /// Read [`Policy::shared_addresses`] again if it changed since the
+    /// last read. Returns how many addresses it now holds when it was
+    /// read, and None when there is no file or it has not changed. On an
+    /// error the list in force stays as it was.
+    ///
+    /// An address that joins or leaves the list starts on full budgets
+    /// of its new kind; its open connections stay open.
+    pub fn reload_shared_addresses(&self) -> anyhow::Result<Option<usize>> {
+        let Some(path) = &self.policy.shared_addresses else {
+            return Ok(None);
+        };
+        let modified = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        {
+            let shared = self.shared();
+            if shared.modified == Some(modified) || shared.rejected == Some(modified) {
+                return Ok(None);
+            }
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        let mut shared = self.shared.write().unwrap_or_else(|e| e.into_inner());
+        let keys = match parse_shared_addresses(&text) {
+            Ok(keys) => keys,
+            Err(e) => {
+                shared.rejected = Some(modified);
+                anyhow::bail!("{}: {e}", path.display());
+            }
+        };
+        let mut addresses = self.addresses();
+        for (key, entry) in addresses.iter_mut() {
+            let now = keys.contains(key);
+            if now != shared.keys.contains(key) {
+                entry.set_budgets(&self.policy, now);
+                entry
+                    .spare
+                    .truncate(self.connection_cap(now).max(1) as usize);
+            }
+        }
+        drop(addresses);
+        let count = keys.len();
+        *shared = SharedAddresses {
+            keys,
+            modified: Some(modified),
+            rejected: None,
+        };
+        Ok(Some(count))
     }
 
     /// Forget addresses with nothing open that have been quiet for an hour
@@ -1284,6 +1476,15 @@ impl RelayState {
             pairings_joined: self.counters.pairings_joined.load(Ordering::Relaxed),
             refused_pairings: self.counters.refused_pairings.load(Ordering::Relaxed),
             open_pairings: self.pairings().open(),
+            shared_addresses: self.shared().keys.len(),
+            refused_shared_connections: self
+                .counters
+                .refused_shared_connections
+                .load(Ordering::Relaxed),
+            refused_shared_registrations: self
+                .counters
+                .refused_shared_registrations
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -3108,10 +3309,12 @@ impl RelayState {
 
     /// Whether `addr` may create one more mailbox address this hour.
     fn address_creation_allowed(&self, addr: IpAddr) -> bool {
+        let key = limit_key(addr);
+        let shared = self.is_shared(key);
         let mut addresses = self.addresses();
         let entry = addresses
-            .entry(limit_key(addr))
-            .or_insert_with(|| AddressState::new(&self.policy));
+            .entry(key)
+            .or_insert_with(|| AddressState::new(&self.policy, shared));
         entry.last_seen = Instant::now();
         entry.address_creations.try_take()
     }
@@ -3511,6 +3714,21 @@ pub async fn expire_periodically(state: Arc<RelayState>, ttl: Duration, every: D
             c.slow_closed
         );
         tokio::time::sleep(every).await;
+    }
+}
+
+/// Read the shared-address file again whenever it changes, forever. A
+/// file that cannot be read or has a bad line is reported and the list in
+/// force kept, so a cron job caught halfway through a write does not lift
+/// the caps on every address it named.
+pub async fn watch_shared_addresses(state: Arc<RelayState>, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        match state.reload_shared_addresses() {
+            Ok(Some(count)) => info!("shared addresses reloaded: {count}"),
+            Ok(None) => {}
+            Err(e) => warn!("keeping the shared addresses in force: {e:#}"),
+        }
     }
 }
 
@@ -4714,6 +4932,178 @@ mod lifecycle_tests {
         assert!(
             state.connect(other).is_ok(),
             "the next /64 is somebody else"
+        );
+    }
+
+    /// A shared-address file as an operator writes it: comments, blank
+    /// lines, IPv6 by its /64; a bad line fails the whole file.
+    #[test]
+    fn shared_address_files_are_read_strictly() {
+        let keys = parse_shared_addresses(
+            "# Tor exits, from the bulk list\n\n185.220.101.1\n  2001:db8:1:2::5  # one exit\n127.0.0.1\n",
+        )
+        .expect("parses");
+        assert_eq!(keys.len(), 3);
+        assert!(keys.contains(&"185.220.101.1".parse::<IpAddr>().unwrap()));
+        assert!(keys.contains(&limit_key("2001:db8:1:2::77".parse().unwrap())));
+        let err = parse_shared_addresses("1.2.3.4\n1.2.3\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "{err}");
+        assert!(parse_shared_addresses("10.0.0.0/8\n").is_err());
+    }
+
+    fn shared_state(dir: &Path, list: &str, policy: Policy) -> Arc<RelayState> {
+        let file = dir.join("shared.txt");
+        std::fs::write(&file, list).unwrap();
+        let state = RelayState::with_store_and_policy(
+            Store::in_memory().expect("store"),
+            Limits::default(),
+            Policy {
+                shared_addresses: Some(file),
+                ..policy
+            },
+        );
+        assert!(state.reload_shared_addresses().unwrap().is_some());
+        state
+    }
+
+    /// A Tor exit on the list holds its own, larger number of
+    /// connections; an ordinary address keeps the usual cap.
+    #[test]
+    fn a_shared_address_gets_its_own_connection_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shared_state(
+            dir.path(),
+            "198.51.100.7\n",
+            Policy {
+                connections_per_address: 2,
+                connections_per_shared_address: 5,
+                ..Policy::default()
+            },
+        );
+        let exit: IpAddr = "198.51.100.7".parse().unwrap();
+        let home: IpAddr = "198.51.100.8".parse().unwrap();
+        let held: Vec<_> = (0..5)
+            .map(|_| state.connect(exit).expect("within the shared cap"))
+            .collect();
+        assert!(state.connect(exit).is_err(), "past the shared cap");
+        let _a = state.connect(home).unwrap();
+        let _b = state.connect(home).unwrap();
+        assert!(
+            state.connect(home).is_err(),
+            "an ordinary address keeps its cap"
+        );
+        let c = state.counters();
+        assert_eq!(c.shared_addresses, 1);
+        assert_eq!(c.refused_connections, 2);
+        assert_eq!(c.refused_shared_connections, 1);
+        drop(held);
+        assert!(state.connect(exit).is_ok(), "places come back");
+    }
+
+    /// Registrations from every shared address come out of one relay-wide
+    /// budget, so hopping to another exit buys nothing, and an ordinary
+    /// address is untouched by it.
+    #[test]
+    fn shared_addresses_register_on_one_relay_wide_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shared_state(
+            dir.path(),
+            "198.51.100.7\n198.51.100.9\n",
+            Policy {
+                registrations_per_hour: 2,
+                shared_registrations_per_hour: 3,
+                ..Policy::default()
+            },
+        );
+        let one: IpAddr = "198.51.100.7".parse().unwrap();
+        let two: IpAddr = "198.51.100.9".parse().unwrap();
+        assert!(state.registration_allowed(one));
+        assert!(state.registration_allowed(one));
+        assert!(state.registration_allowed(two));
+        assert!(
+            !state.registration_allowed(two),
+            "the other exit shares the budget"
+        );
+        assert!(!state.registration_allowed(one));
+        assert_eq!(state.counters().refused_shared_registrations, 2);
+        let home: IpAddr = "203.0.113.5".parse().unwrap();
+        assert!(state.registration_allowed(home));
+        assert!(state.registration_allowed(home));
+        assert!(!state.registration_allowed(home));
+        assert_eq!(state.counters().refused_shared_registrations, 2);
+    }
+
+    /// A shared address counts as many ordinary ones for uploads and
+    /// mailbox addresses, in step with its connection cap.
+    #[test]
+    fn a_shared_address_has_budgets_in_step_with_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shared_state(
+            dir.path(),
+            "198.51.100.7\n",
+            Policy {
+                connections_per_address: 2,
+                connections_per_shared_address: 6,
+                address_creations_per_hour: 2,
+                blob_mib_per_address_per_hour: 1,
+                ..Policy::default()
+            },
+        );
+        let exit: IpAddr = "198.51.100.7".parse().unwrap();
+        for _ in 0..6 {
+            assert!(state.address_creation_allowed(exit));
+        }
+        assert!(!state.address_creation_allowed(exit));
+        assert!(state.upload_allowed(exit, 3 * 1024 * 1024));
+        assert!(!state.upload_allowed(exit, 1));
+    }
+
+    /// The list is read again when it changes; an address that leaves it
+    /// is back on the ordinary cap, and a broken file keeps the old list.
+    #[test]
+    fn the_shared_list_reloads_and_a_bad_one_keeps_the_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shared_state(
+            dir.path(),
+            "198.51.100.7\n",
+            Policy {
+                connections_per_address: 1,
+                connections_per_shared_address: 3,
+                ..Policy::default()
+            },
+        );
+        assert!(
+            state.reload_shared_addresses().unwrap().is_none(),
+            "unchanged"
+        );
+        let exit: IpAddr = "198.51.100.7".parse().unwrap();
+        let file = dir.path().join("shared.txt");
+        let touch = |text: &str, secs: u64| {
+            std::fs::write(&file, text).unwrap();
+            let f = std::fs::File::options().write(true).open(&file).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        touch("198.51.100.7\nnot an address\n", 1_000);
+        assert!(state.reload_shared_addresses().is_err());
+        assert!(
+            state.reload_shared_addresses().unwrap().is_none(),
+            "reported once"
+        );
+        assert_eq!(state.counters().shared_addresses, 1, "kept");
+        touch("198.51.100.8\n", 2_000);
+        assert_eq!(state.reload_shared_addresses().unwrap(), Some(1));
+        let _one = state.connect(exit).unwrap();
+        assert!(
+            state.connect(exit).is_err(),
+            "off the list, the ordinary cap"
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert!(state.reload_shared_addresses().is_err());
+        assert_eq!(
+            state.counters().shared_addresses,
+            1,
+            "a missing file keeps the list"
         );
     }
 

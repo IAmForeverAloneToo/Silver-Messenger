@@ -18,6 +18,7 @@ Contents:
 - [A first deployment, step by step](#a-first-deployment-step-by-step)
 - [Sizing](#sizing)
 - [The limits](#the-limits)
+  - [Tor users and limits](#tor-users-and-limits)
 - [The log](#the-log)
 - [Monitoring](#monitoring)
 - [Day to day](#day-to-day)
@@ -175,7 +176,9 @@ HiddenServicePort 80 127.0.0.1:7777
 
 and restart Tor; `/var/lib/tor/silver-relay/hostname` holds the
 address. Clients use `silver --relay ws://<that address>.onion/ws
---proxy socks5://127.0.0.1:9050`. The onion address is the relay's
+--tor` (the built-in Tor of the release builds), or `--proxy
+socks5://127.0.0.1:9050` with Tor of their own; a client refuses an
+`.onion` relay any other way. The onion address is the relay's
 identity: give it to people the way you would an invite link. This
 recipe was run live with 0.18.0: a relay that knew only its onion name,
 reached through Tor by two clients, a message each way.
@@ -183,9 +186,18 @@ reached through Tor by two clients, a message each way.
 Leave `--trusted-proxy` unset here. Tor connects from `127.0.0.1` and
 passes the client's own headers through untouched, so naming loopback
 would let every onion client pick the address it is counted, limited and
-banned under. Unset, every onion client shares one address, so raise
-`--connections-per-address` and `--registrations-per-hour` to what the
-relay's users need.
+banned under. Unset, every onion client shares one address: put
+`127.0.0.1` in a `--shared-addresses` file so they get the caps for a
+shared address rather than sixteen connections between them (see "Tor
+users and limits" below).
+
+Tor's own defence against floods of an onion service, proof of work
+(`HiddenServicePoWDefensesEnabled 1` in the torrc, C Tor 0.4.8 or later),
+works with this recipe. Clients using Tor of their own solve its puzzles;
+the built-in Tor does not yet (its solver is still experimental in
+Arti), so while the relay is under attack and the defence is active,
+those clients wait behind the ones that solve puzzles and may not get
+through until the attack ends.
 
 ### The key clients pin
 
@@ -299,8 +311,11 @@ capitals with `SILVER_RELAY_` in front: `--max-connections` is
 | --- | --- | --- | --- |
 | `--invite-token` | none | Who may register a new identity | You want a closed relay; `admin invite-set` changes it without a restart |
 | `--max-identities` | 100000 | Identities the relay keeps, linked devices included (each person's devices count, at most eight per person) | A small relay: set it to the number of people you expect, times the devices each may link, with room |
-| `--registrations-per-hour` | 20 per address | New identities from one address (a linked device or a device revocation counts as one); 0 closes registration | A shared address (a NAT, a Tor exit) registers many people at once |
-| `--connections-per-address` | 16 | Open connections from one address | Many users behind one NAT (raise), or abuse (lower) |
+| `--registrations-per-hour` | 20 per address | New identities from one address (a linked device or a device revocation counts as one); 0 closes registration | A NAT that registers many people at once; Tor exits go in `--shared-addresses` instead |
+| `--connections-per-address` | 16 | Open connections from one address (a client holds two) | Many users behind one NAT (raise), or abuse (lower) |
+| `--shared-addresses <FILE>` | none | Addresses many people share, one to a line (Tor exits, `127.0.0.1` for an onion service), with the caps below | You expect users over Tor; see "Tor users and limits" |
+| `--shared-connections-per-address` | 256 | Open connections from one shared address; its upload, mailbox address and pairing budgets grow in step | Busy exits refuse your Tor users (raise), or abuse from them (lower) |
+| `--shared-registrations-per-hour` | 20 | New identities from all shared addresses together, one budget between them; 0 closes registration over them | Tor users cannot register (raise), or a run of throwaway identities over Tor (lower, or use the invite token) |
 | `--max-connections` | 4096 | Open connections in total | The host is bigger or smaller than that |
 | `--idle-timeout-secs` | 120 | A silent connection is closed after this | Clients ping every 30 seconds; only if a network needs longer |
 | `--sends-per-minute` | 60 | Messages one authenticated connection may submit | Bots or bulk senders |
@@ -372,6 +387,49 @@ A limit that says no is counted (`silver_relay_refused_total` by reason in
 the metrics, and the hourly line in the log), so you see when one bites
 before anyone complains.
 
+### Tor users and limits
+
+Everyone who reaches the relay through Tor arrives from a Tor exit's
+address, and many people use each exit, so the per-address limits fall
+on all of them together. A client holds two connections, so sixteen
+connections per address is eight Tor users per exit, and one person
+could take an exit's whole hourly allowance of registrations and lock
+everyone else on it out. An onion service has the same problem in full:
+every client arrives from `127.0.0.1`.
+
+`--shared-addresses <FILE>` names those addresses. Each line is one IP
+address (an IPv6 address counts by its /64, as everywhere in the
+limits); `#` starts a comment and blank lines are skipped. A shared
+address may hold `--shared-connections-per-address` connections (256 by
+default, so about 128 people per exit), its upload, mailbox address and
+pairing budgets are as many times the ordinary ones, and new identities from
+every shared address come out of one relay-wide budget,
+`--shared-registrations-per-hour` (20 by default), so moving to another
+exit does not buy a fresh one. That budget can run out for honest users
+while someone spends it; a relay that wants a firm gate over Tor sets the
+invite token, which shared addresses go through like any other.
+
+The relay fetches nothing. You fill the file, and the relay reads it
+again within a minute of a change. A line that is not an address fails
+the file: at start the relay will not run, and later it keeps the list
+it had and says so in the log. For Tor exits, the Tor Project publishes
+the current list, which a daily cron job can write in place, writing a
+temporary file first so the relay never reads half of one:
+
+```sh
+curl -fsS https://check.torproject.org/torbulkexitlist -o /etc/silver-relay/tor-exits.tmp \
+  && mv /etc/silver-relay/tor-exits.tmp /etc/silver-relay/tor-exits
+```
+
+with `SILVER_RELAY_SHARED_ADDRESSES=/etc/silver-relay/tor-exits` in
+`relay.env`. For an onion service, a file with the single line
+`127.0.0.1` does. Refusals to shared addresses are counted on their own
+as well (`silver_relay_shared_refused_total`), and `silver-relay admin
+status` shows them when the list is set.
+
+The list is about limits only: it does not ban, trust or log anything,
+and an address on it is still banned if you ban it.
+
 ## The log
 
 The relay logs to the journal (`journalctl -u silver-relay`). At the
@@ -419,6 +477,7 @@ say:
 | `silver_relay_connections_open`, `silver_relay_connections_limit` | Open WebSocket connections against the cap |
 | `silver_relay_connected_addresses` | Distinct client addresses connected |
 | `silver_relay_refused_total{reason}` | Refusals by kind: `connection`, `registration`, `upload`, `mailbox_address` |
+| `silver_relay_shared_addresses`, `silver_relay_shared_refused_total{reason}` | Addresses on the `--shared-addresses` list, and refusals to them by kind, also in the totals above |
 | `silver_relay_idle_closed_total` | Connections closed for silence |
 | `silver_relay_slow_closed_total` | Connections closed because the client stopped reading what was written to it (a frame did not go within 30 seconds) |
 | `silver_relay_anonymous_submissions_total` | Messages submitted on connections that never logged in |

@@ -162,9 +162,10 @@ from one of those to 0.12.0 is done once by hand, from the releases page
 or a package manager. Every release after that is one command.
 
 `silver --check-release` is `silver update --check` under its older name.
-Both, and the daily check, go through the proxy and the extra roots this
-data directory remembers, as the relay connection does, so a client whose
-traffic is routed through Tor does not step outside it. A protected
+Both, and the daily check, go through the proxy or the built-in Tor and
+the extra roots this data directory remembers, as the relay connection
+does, so a client whose traffic is routed through Tor does not step
+outside it. A protected
 directory asks for its passphrase so that they can be read; `--proxy` on
 the command line answers the question without it.
 
@@ -384,6 +385,10 @@ silver --relay <URL>       relay WebSocket URL; remembered in config.json   (env
 silver --data-dir <DIR>    where keys, contacts and history live            (env SILVER_DATA_DIR)
 silver --ca-cert <PEM>     extra trusted root certificates for wss://; remembered (env SILVER_CA_CERT)
 silver --proxy <URL>       proxy to reach the relay through: http://host:port (CONNECT) or socks5://host:port (Tor); remembered (env SILVER_PROXY, else HTTPS_PROXY / ALL_PROXY)
+silver --tor               reach the relay and the releases page through the built-in Tor (release builds); remembered until --no-tor
+silver --no-tor            stop using the built-in Tor
+silver --tor-bridge <LINE> a bridge for the built-in Tor, on a network that blocks Tor; once per bridge, `none` forgets them; remembered
+silver --tor-transport <PATH>  the pluggable transport program those bridges need (lyrebird), installed separately; `none` forgets it; remembered
 silver --pin <PIN>         pin the relay's TLS key (sha256:<hex>); refuse any other; remembered (env SILVER_PIN)
 silver --print-pin         connect once, print the pin of the key the relay presents and whether its certificate is trusted, and exit
 silver update              replace this binary with the newest release, after checking it against the releases page, SHA256SUMS and the project's signature
@@ -487,7 +492,37 @@ and the anonymous connection. An HTTP `CONNECT` proxy (`--proxy
 http://proxy.corp:3128`, or `HTTPS_PROXY`) works too. A relay published
 as an onion service is reached the same way, over plain `ws://`, which
 Tor encrypts end to end: `silver --relay ws://<address>.onion/ws --proxy
-socks5://127.0.0.1:9050`.
+socks5://127.0.0.1:9050`. The client refuses an `.onion` relay any other
+way, rather than hand its name to the system's resolver.
+
+The release builds of `silver` also carry Tor themselves (Arti, the Tor
+Project's Rust implementation), off until you turn it on: `silver --tor`,
+or "built-in Tor" when the first start asks about a proxy. Nothing needs
+installing, each connection gets a circuit of its own as above, and the
+setting is remembered until `silver --no-tor`.
+
+While it is on, nothing
+the client does connects any other way: not the relay, not the release
+check, not `silver update`; if Tor cannot start or cannot reach the
+network the client connects to nothing and says why, and the status
+line says how far Tor has got ("via Tor" once it is ready). The first
+start of Tor takes a few seconds to tens of seconds while it fetches the
+directory, which it keeps in a `tor` folder in the data directory for
+next time. Built-in Tor and a proxy are one or the other: with Tor on, a
+proxy is refused rather than quietly used instead. A build from source
+has it only with `--features silver-tui/tor`; without that, `--tor` says
+so and connects to nothing.
+
+On a network that blocks Tor, the built-in Tor takes bridges: get lines
+from https://bridges.torproject.org (or by mail from
+bridges@torproject.org), give each with `--tor-bridge '<line>'`, and for
+bridges that need a pluggable transport (`obfs4`, `snowflake`,
+`webtunnel`) install the transport program yourself and name it with
+`--tor-transport`: lyrebird covers all three (Debian packages it as
+`lyrebird`). Silver Messenger ships no transport
+programs. Tor Browser
+already carries them: with it running, `--proxy socks5://127.0.0.1:9150`
+uses its connection, bridges and all, instead of the built-in Tor.
 
 ## Running a relay
 

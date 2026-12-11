@@ -261,7 +261,10 @@ struct Outage {
 /// certificate, a refusal).
 fn outage_cause(reason: &str) -> String {
     let lower = reason.to_lowercase();
-    if lower.contains("connection refused") {
+    // Tor's own words say more than any of the guesses below.
+    if reason.contains("Tor") {
+        reason.to_owned()
+    } else if lower.contains("connection refused") {
         "nothing answers at its address".to_owned()
     } else if lower.contains("reset")
         || lower.contains("without closing handshake")
@@ -845,6 +848,10 @@ pub struct App {
     lock_requested: bool,
     /// Where an update stands (`/update`).
     update: UpdateState,
+    /// The built-in Tor client, when the settings turned it on: requests
+    /// to the releases page go through it too, and the status line says
+    /// how far it has got.
+    pub tor: Option<silver_client::Tor>,
     /// `/update` was asked for with a release ready: put it in place and
     /// start it.
     restart_requested: bool,
@@ -1123,6 +1130,7 @@ impl App {
             confirm_patience: CONFIRM_PATIENCE,
             lock_requested: false,
             update: UpdateState::Idle,
+            tor: None,
             restart_requested: false,
             rotated: false,
             next_expiry: None,
@@ -1358,11 +1366,7 @@ impl App {
                     format!("This is Silver Messenger {current}; asking the releases page…"),
                 );
                 self.update = UpdateState::Busy;
-                let options = self
-                    .store
-                    .load_config()
-                    .map(|c| crate::update::options_from(&c))
-                    .unwrap_or_default();
+                let options = self.release_options();
                 let tx = self.internal_tx.clone();
                 tokio::spawn(async move {
                     let result = silver_client::update::latest_release(
@@ -1386,6 +1390,19 @@ impl App {
 
     /// A newer release is out (the daily check found it): get it ready in
     /// the background.
+    /// How a request to the releases page goes: the way the relay
+    /// connection goes. Settings that cannot be read leave Tor on if it
+    /// was, rather than fall back to a direct request.
+    fn release_options(&self) -> silver_client::tls::ConnectOptions {
+        match self.store.load_config() {
+            Ok(config) => crate::update::options_from(&config, self.tor.as_ref()),
+            Err(_) => silver_client::tls::ConnectOptions {
+                tor: self.tor.clone(),
+                ..Default::default()
+            },
+        }
+    }
+
     pub fn offer_update(&mut self, release: silver_client::update::Release) {
         if crate::update::managed_by().is_some() {
             self.system(
@@ -1409,11 +1426,7 @@ impl App {
                 release.version()
             ),
         );
-        let options = self
-            .store
-            .load_config()
-            .map(|c| crate::update::options_from(&c))
-            .unwrap_or_default();
+        let options = self.release_options();
         let data_dir = self.store.root().to_path_buf();
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {

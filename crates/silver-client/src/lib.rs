@@ -26,12 +26,14 @@ pub mod preview;
 pub mod proxy;
 pub mod receipts;
 mod rollback;
+pub mod route;
 pub mod sequence;
 pub mod sessions;
 pub mod store;
 mod submitter;
 mod tail;
 pub mod tls;
+pub mod tor;
 pub mod transparency;
 pub mod update;
 pub mod vault;
@@ -59,7 +61,9 @@ pub use linking::{
 };
 pub use proxy::Proxy;
 pub use receipts::ReceiptQueue;
+pub use route::Route;
 pub use sessions::{PqLevel, SessionError, SessionInfo, SessionStore, SharedSessions};
+pub use tor::{Tor, TorProgress, TorSettings};
 pub use transparency::{Discrepancy, LogStore, SharedLog};
 
 /// What this client understands beyond plain text, advertised inside every

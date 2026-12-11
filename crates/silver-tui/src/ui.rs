@@ -1189,6 +1189,16 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(format!(" {dot} {label} "), style),
         Span::styled(app.relay_url.clone(), app.theme.dim),
     ];
+    // Built-in Tor: where it stands until it is ready, then a plain mark
+    // that the route is Tor.
+    if let Some(tor) = &app.tor {
+        match tor.progress() {
+            silver_client::TorProgress::Ready => {
+                spans.push(Span::styled("  via Tor", app.theme.dim));
+            }
+            progress => spans.push(Span::styled(format!("  {progress}"), app.theme.warn)),
+        }
+    }
     if let Some(name) = &app.device_name {
         spans.push(Span::styled(
             format!("  device {}", silver_client::files::printable(name, 32)),

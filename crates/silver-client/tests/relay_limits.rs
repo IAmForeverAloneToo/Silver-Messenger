@@ -2,6 +2,10 @@
 //! its idle timeout, driven with raw WebSocket connections so each one can
 //! be counted, named and timed.
 
+// Test servers and raw relay clients open their own sockets; the rule
+// that every connection goes through the route is for the library.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

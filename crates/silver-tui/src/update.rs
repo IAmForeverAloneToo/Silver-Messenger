@@ -18,7 +18,7 @@ use anyhow::{Context, bail};
 use silver_client::update::{
     self, RELEASE_BY_TAG_API, RELEASES_API, Release, compare, install, parse_version,
 };
-use silver_client::{Store, tls::ConnectOptions};
+use silver_client::{Store, Tor, tls::ConnectOptions};
 
 use crate::{Args, EnvSecrets, release_options};
 
@@ -164,7 +164,18 @@ pub fn relaunch(exe: &Path) -> anyhow::Result<std::convert::Infallible> {
 /// The settings' proxy and certificate for a request to the releases
 /// page, as the relay connection goes: from inside the client, where the
 /// directory is already open.
-pub fn options_from(config: &silver_client::Config) -> ConnectOptions {
+///
+/// With built-in Tor on, the request goes through `tor`, the client this
+/// process already runs, and through nothing else: without one it is
+/// refused, never made directly.
+pub fn options_from(config: &silver_client::Config, tor: Option<&Tor>) -> ConnectOptions {
+    if config.tor {
+        return ConnectOptions {
+            extra_ca_certs: config.ca_cert.iter().cloned().collect(),
+            tor: Some(tor.cloned().unwrap_or_else(Tor::missing)),
+            ..Default::default()
+        };
+    }
     ConnectOptions {
         extra_ca_certs: config.ca_cert.iter().cloned().collect(),
         proxy: config
@@ -192,7 +203,7 @@ pub async fn run(
         // The kept copy is checked against the release it was kept as,
         // which is a request to the releases page, made the way every
         // other one is.
-        let options = release_options(args.proxy.clone(), args.ca_cert.clone(), data_dir, secrets)?;
+        let options = release_options(args, data_dir, secrets)?;
         return go_back(&exe, data_dir, &options, yes).await;
     }
 
@@ -207,7 +218,7 @@ pub async fn run(
         return Ok(());
     }
 
-    let options = release_options(args.proxy.clone(), args.ca_cert.clone(), data_dir, secrets)?;
+    let options = release_options(args, data_dir, secrets)?;
     let current = env!("CARGO_PKG_VERSION");
 
     let release = match &to {

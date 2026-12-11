@@ -1,5 +1,9 @@
 //! The client reaches the relay through an HTTP CONNECT proxy.
 
+// Test servers and raw relay clients open their own sockets; the rule
+// that every connection goes through the route is for the library.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

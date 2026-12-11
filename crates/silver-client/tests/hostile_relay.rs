@@ -10,6 +10,10 @@
 //! WebSocket proxy in front of it that can rewrite, drop or repeat what
 //! the relay says and can refuse the anonymous connection.
 
+// Test servers and raw relay clients open their own sockets; the rule
+// that every connection goes through the route is for the library.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

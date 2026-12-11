@@ -22,7 +22,7 @@ use crate::files::{self, FileInfo};
 use crate::groups::{MailboxWatch, Post};
 use crate::linking::{DeviceLink, Provisioning};
 use crate::outbox::Outbox;
-use crate::proxy::Proxy;
+use crate::route::Route;
 use crate::sessions::{SessionError, SessionInfo, SharedSessions};
 use crate::store::Contact;
 use crate::submitter::{SubmitEvent, Submitter};
@@ -841,7 +841,7 @@ impl Client {
         options: ConnectOptions,
     ) -> anyhow::Result<(Self, mpsc::Receiver<ClientEvent>)> {
         let connectors = connectors(&options)?;
-        let proxy = options.proxy.as_deref().map(Proxy::parse).transpose()?;
+        let route = Route::from_options(&options)?;
         let outbox = Outbox::load(options.outbox_store.clone())?;
         let pending: PendingIds = Arc::new(Mutex::new(outbox.ids()));
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -869,7 +869,7 @@ impl Client {
             pairing: Arc::new(crate::pairing::Route {
                 relay_url: relay_url.clone(),
                 connector: connectors.anonymous.clone(),
-                proxy: proxy.clone(),
+                way: route.clone(),
             }),
         };
         // The task's handle must not keep the task alive: a front end that
@@ -884,7 +884,7 @@ impl Client {
                 relay_url,
                 identity,
                 connectors,
-                proxy,
+                route,
                 invite_token: options.invite_token.clone(),
                 sessions: options.sessions,
                 submit_authenticated: options.submit_authenticated,
@@ -2509,7 +2509,7 @@ struct Setup {
     relay_url: String,
     identity: Arc<Identity>,
     connectors: Connectors,
-    proxy: Option<Proxy>,
+    route: Route,
     invite_token: Option<String>,
     sessions: Option<SharedSessions>,
     submit_authenticated: bool,
@@ -2865,16 +2865,7 @@ async fn session(
     let relay_url = setup.relay_url.as_str();
     let identity = setup.identity.as_ref();
     debug!("connecting to {relay_url}");
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        open_websocket(
-            relay_url,
-            setup.connectors.main.clone(),
-            setup.proxy.as_ref(),
-        ),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("connect timed out"))??;
+    let ws = open_relay(relay_url, setup.connectors.main.clone(), &setup.route).await?;
     let (mut sink, mut stream) = ws.split();
 
     // --- handshake: challenge -> auth -> auth_ok ---------------------------
@@ -3491,7 +3482,7 @@ async fn session(
                                 submission = Submission::Anonymous(Submitter::spawn(
                                     relay_url.to_owned(),
                                     setup.connectors.anonymous.clone(),
-                                    setup.proxy.clone(),
+                                    setup.route.clone(),
                                 ));
                             }
                             let _ = ev_tx
@@ -4959,7 +4950,7 @@ fn is_contact(setup: &Setup, account: &UserId) -> bool {
         .is_some_and(|keys| lock(keys).contains_key(account))
 }
 
-pub(crate) type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type Ws = WebSocketStream<MaybeTlsStream<crate::route::Stream>>;
 type WsSink = futures_util::stream::SplitSink<Ws, WsMessage>;
 
 /// Connect to a `wss://` relay once and report the pin of the key it
@@ -4976,13 +4967,8 @@ pub async fn observe_relay(url: &str, options: &ConnectOptions) -> anyhow::Resul
         anyhow::bail!("only a wss:// relay has a certificate to pin");
     }
     let (connector, seen) = observing_connector(options)?;
-    let proxy = options.proxy.as_deref().map(Proxy::parse).transpose()?;
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        open_websocket(url, connector, proxy.as_ref()),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("connect timed out"))??;
+    let route = Route::from_options(options)?;
+    let ws = open_relay(url, connector, &route).await?;
     drop(ws);
     seen.lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4990,21 +4976,15 @@ pub async fn observe_relay(url: &str, options: &ConnectOptions) -> anyhow::Resul
         .ok_or_else(|| anyhow::anyhow!("the relay presented no certificate"))
 }
 
-/// Open the WebSocket, directly or through a CONNECT proxy. TLS (for
-/// `wss://`) is always negotiated end to end with the relay by us.
-pub(crate) async fn open_websocket(
+/// Open the WebSocket to the relay along `route`: wait until the route can
+/// carry a connection (for Tor, until it has the network directory), then
+/// connect and upgrade within the route's time. TLS (for `wss://`) is
+/// always negotiated end to end with the relay by us, whatever the route.
+pub(crate) async fn open_relay(
     url: &str,
     connector: Connector,
-    proxy: Option<&Proxy>,
+    route: &Route,
 ) -> anyhow::Result<Ws> {
-    let config = Some(relay_frame_limits());
-    let Some(proxy) = proxy else {
-        let (ws, _) =
-            tokio_tungstenite::connect_async_tls_with_config(url, config, false, Some(connector))
-                .await
-                .map_err(describe_connect_error)?;
-        return Ok(ws);
-    };
     let request = url.into_client_request().map_err(describe_connect_error)?;
     let uri = request.uri();
     let host = uri
@@ -5015,16 +4995,24 @@ pub(crate) async fn open_websocket(
         Some("wss") => 443,
         _ => 80,
     });
-    debug!(
-        "tunnelling to {host}:{port} via proxy {}:{}",
-        proxy.host, proxy.port
-    );
-    let stream = proxy.connect(&host, port).await?;
-    let (ws, _) =
-        tokio_tungstenite::client_async_tls_with_config(request, stream, config, Some(connector))
-            .await
-            .map_err(describe_connect_error)?;
-    Ok(ws)
+    route.ready().await?;
+    let open = async {
+        debug!("connecting to {host}:{port} ({route:?})");
+        let stream = route.connect(&host, port).await?;
+        let config = Some(relay_frame_limits());
+        let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+            request,
+            stream,
+            config,
+            Some(connector),
+        )
+        .await
+        .map_err(describe_connect_error)?;
+        anyhow::Ok(ws)
+    };
+    tokio::time::timeout(route.connect_timeout(&host), open)
+        .await
+        .map_err(|_| anyhow::anyhow!("connect timed out"))?
 }
 
 /// What the client will read in one WebSocket message.

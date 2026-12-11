@@ -77,7 +77,7 @@ a fresh clone at the tag, on Linux:
 ```sh
 SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
 RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME/.cargo=/cargo" \
-cargo auditable build --release --locked --workspace --target x86_64-unknown-linux-musl
+cargo auditable build --release --locked --workspace --features silver-tui/tor --target x86_64-unknown-linux-musl
 sha256sum target/x86_64-unknown-linux-musl/release/silver-relay   # compare with SHA256SUMS
 ```
 

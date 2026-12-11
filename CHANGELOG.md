@@ -60,6 +60,11 @@ reading a short code; backups run on their own into a folder, under
 twelve recovery words; and a verified mark says when and how it was
 set.
 
+Tor built into the client, off until a person turns it on: the release
+`silver` carries Arti, the Tor Project's Rust implementation, so
+reaching a relay through Tor no longer needs Tor installed. Relays get
+limits of their own for the addresses Tor users share.
+
 **Upgrading.** Everything new in the data directory and in a backup is
 an optional field, which an older client ignores: a backup made by
 this version opens in 1.0 and 1.1, which restore what they know of it,
@@ -72,6 +77,16 @@ it, which the client says when asked for a code. Protocol v4 is
 unchanged: pairing is a 1.x feature under `docs/PROTOCOL.md` section
 15.1.
 
+Built-in Tor changes nothing on the wire or in the relay's database. A
+client with it on writes `"tor": true` to `config.json`, carries the
+setting and its bridges in a backup, and keeps Tor's state in a `tor`
+folder in the data directory. Going back to 1.1.0 or earlier with Tor
+on loses it, and so does restoring such a backup there: an older client
+does not know the setting and connects directly, so turn it off
+(`silver --no-tor`) and set `--proxy` to a Tor of your own first. A
+relay needs no change; `--shared-addresses` is for one with users over
+Tor.
+
 ### Security
 
 - Pictures are decoded by pure-Rust decoders after their declared size
@@ -83,6 +98,13 @@ unchanged: pairing is a 1.x feature under `docs/PROTOCOL.md` section
   after the end from a JPEG, and text chunks and `eXIf` from a PNG,
   keeping only the orientation; `/send --original` sends the file as it
   is. Other kinds are sent unchanged.
+- Every connection the client makes, to the relay, for the pin check
+  and for releases, goes through one route chosen at start (built-in
+  Tor, a proxy, or directly) and fails closed: nothing falls back to
+  another way. A relay at an `.onion` address is refused unless the
+  route goes through Tor; it used to be handed to the system's resolver
+  when no proxy was set. A lint (`clippy.toml` in silver-client) refuses
+  any other way of opening a connection.
 
 ### Added
 
@@ -117,6 +139,29 @@ unchanged: pairing is a 1.x feature under `docs/PROTOCOL.md` section
   and who to ask to add you back.
 - The first start offers to restore from a backup, with its words or
   its passphrase.
+- Built-in Tor (`--tor`, `--no-tor`, or "built-in Tor" at the first
+  start's proxy question), in the release builds and in a build from
+  source with `--features silver-tui/tor`. Each connection gets its own
+  circuit; the relay connection, the anonymous one, the release check
+  and `silver update` all go through it; the status line shows Tor's
+  progress until it is ready. Built-in Tor and a proxy cannot both be
+  set. A build without it refuses to connect when the settings ask for
+  it, rather than connect directly.
+- Bridges for the built-in Tor on networks that block Tor
+  (`--tor-bridge`, one per bridge), and the path of a pluggable
+  transport program installed separately (`--tor-transport`, such as
+  lyrebird). No transport program is shipped.
+- With built-in Tor on, the anonymous connection opens after a random
+  2 to 20 seconds, so it does not open in step with the logged-in one.
+- Relay: `--shared-addresses <FILE>` names addresses many people share
+  (Tor exits, or `127.0.0.1` behind an onion service), read again
+  within a minute of a change; the relay fetches nothing. They get
+  `--shared-connections-per-address` connections (256) with upload and
+  mailbox address budgets in step, and their registrations come out of
+  one relay-wide budget, `--shared-registrations-per-hour` (20).
+  Metrics `silver_relay_shared_addresses` and
+  `silver_relay_shared_refused_total`, a relay attack test, and
+  "Tor users and limits" in `docs/OPERATING.md`.
 
 ### Changed
 
@@ -127,6 +172,10 @@ unchanged: pairing is a 1.x feature under `docs/PROTOCOL.md` section
   the person to compare it again; `/rekey` says to tell contacts.
 - `/add`, the first message to an unverified contact and `/verify` say
   in a line what a check is worth and how to make it.
+- The client and the terminal app need Rust 1.92 to build (Arti's
+  minimum); the pinned compiler is newer already.
+- Connecting through Tor or a SOCKS proxy waits up to 30 seconds, and
+  to an onion relay up to 60, rather than 10.
 
 ## 1.1.0 - 2026-12-10
 

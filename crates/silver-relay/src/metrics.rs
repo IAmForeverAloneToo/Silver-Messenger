@@ -205,6 +205,26 @@ pub fn render(state: &RelayState, tls: Option<&CertStore>) -> String {
         &[("reason", "mailbox_address")],
         c.refused_mailbox_addresses,
     );
+    t.gauge(
+        "silver_relay_shared_addresses",
+        "Client addresses on the shared-address list (Tor exits and the like).",
+        c.shared_addresses,
+    );
+    t.header(
+        "silver_relay_shared_refused_total",
+        "counter",
+        "Requests refused to shared addresses since start, by what was refused; also in silver_relay_refused_total.",
+    );
+    t.sample(
+        "silver_relay_shared_refused_total",
+        &[("reason", "connection")],
+        c.refused_shared_connections,
+    );
+    t.sample(
+        "silver_relay_shared_refused_total",
+        &[("reason", "registration")],
+        c.refused_shared_registrations,
+    );
     t.counter(
         "silver_relay_idle_closed_total",
         "Connections closed for staying silent past the idle timeout.",

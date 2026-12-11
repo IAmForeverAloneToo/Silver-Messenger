@@ -349,11 +349,42 @@ def pairing_connections_carry_nothing_else(relay):
     assert w.recv().get("code") == "not_found", "a message went somewhere before anyone joined"
 
 
+def a_shared_address_cannot_take_every_place(relay):
+    """Tor users share their exit's address, so the relay lets an address
+    on the operator's shared list hold more connections than an ordinary
+    one (here 40 instead of 16). The cap must still hold, or one client
+    behind an exit holds every place the relay has."""
+    held, refused = [], 0
+    for _ in range(60):
+        try:
+            w = WS(relay.port)
+            f = w.recv()
+            if f.get("type") == "challenge":
+                held.append(w)
+            else:
+                refused += 1
+        except (EOFError, OSError):
+            refused += 1
+    for w in held:
+        w.s.close()
+    assert 16 < len(held) <= 40, f"{len(held)} connections held from one shared address"
+    assert relay.metric("silver_relay_shared_addresses") == 1
+    counted = relay.metric('silver_relay_shared_refused_total{reason="connection"}')
+    assert counted and counted >= 20, f"{counted} shared refusals counted for {refused}"
+
+
+# Written by main(): the loopback address, which is where every
+# connection in these tests comes from, on the shared-address list.
+SHARED_FILE = os.path.join(tempfile.gettempdir(), f"silver-attack-shared-{os.getpid()}.txt")
+
 RELAY_ARGS = {
     address_creations_are_capped_across_reconnects: ("--address-creations-per-hour", "5"),
     pairing_codes_cannot_be_guessed_twice_or_in_bulk: ("--pairings-per-hour", "6"),
     pairing_nameplates_cannot_be_squatted_past_the_cap: (
         "--max-pairings", "4", "--trusted-proxy", "127.0.0.1",
+    ),
+    a_shared_address_cannot_take_every_place: (
+        "--shared-addresses", SHARED_FILE, "--shared-connections-per-address", "40",
     ),
 }
 
@@ -370,12 +401,15 @@ ATTACKS = [
     pairing_codes_cannot_be_guessed_twice_or_in_bulk,
     pairing_nameplates_cannot_be_squatted_past_the_cap,
     pairing_connections_carry_nothing_else,
+    a_shared_address_cannot_take_every_place,
 ]
 
 
 def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))
     failed = 0
+    with open(SHARED_FILE, "w") as f:
+        f.write("# every connection in these tests\n127.0.0.1\n")
     for attack in ATTACKS:
         relay = Relay(*RELAY_ARGS.get(attack, ()))
         try:
@@ -387,6 +421,7 @@ def main():
             traceback.print_exc()
         finally:
             relay.stop()
+    os.remove(SHARED_FILE)
     if failed:
         print(f"{failed} attack(s) still work", file=sys.stderr)
         sys.exit(1)

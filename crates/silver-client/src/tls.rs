@@ -32,6 +32,9 @@ pub struct ConnectOptions {
     /// A proxy URL to reach the relay through: `http://` for an HTTP
     /// CONNECT proxy, `socks5://` for SOCKS5 (Tor, say).
     pub proxy: Option<String>,
+    /// The built-in Tor client to reach the relay through, instead of a
+    /// proxy (see [`crate::tor`]). With one, nothing connects any other way.
+    pub tor: Option<crate::tor::Tor>,
     /// Public-key pins for the relay's certificate chain (see [`Pin`]).
     /// When any are set, a `wss://` connection is refused unless one of
     /// them matches a certificate the relay presents.
@@ -106,6 +109,7 @@ impl std::fmt::Debug for ConnectOptions {
         f.debug_struct("ConnectOptions")
             .field("extra_ca_certs", &self.extra_ca_certs)
             .field("proxy", &self.proxy)
+            .field("tor", &self.tor)
             .field("pins", &self.pins)
             .field("outbox_store", &self.outbox_store.is_some())
             .field("invite_token", &self.invite_token.is_some())

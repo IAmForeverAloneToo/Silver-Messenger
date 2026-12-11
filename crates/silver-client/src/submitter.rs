@@ -27,12 +27,18 @@ use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, warn};
 
-use crate::connection::{open_websocket, read_frame};
-use crate::proxy::Proxy;
+use crate::connection::{open_relay, read_frame};
+use crate::route::Route;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Through Tor, the anonymous connection waits a random time in this
+/// range, in milliseconds, before each connection it makes, so that it
+/// does not reach the relay at the same moment as the logged-in one. On a
+/// separate circuit it has a network address of its own; arriving in the
+/// same instant would pair the two anyway.
+const TOR_JITTER_MS: std::ops::RangeInclusive<u64> = 2_000..=20_000;
 
 pub(crate) enum SubmitEvent {
     /// Connected; frames handed over now will be submitted. `nonce` is
@@ -77,10 +83,10 @@ pub(crate) struct Submitter {
 }
 
 impl Submitter {
-    pub(crate) fn spawn(relay_url: String, connector: Connector, proxy: Option<Proxy>) -> Self {
+    pub(crate) fn spawn(relay_url: String, connector: Connector, route: Route) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let (ev_tx, ev_rx) = mpsc::channel(64);
-        tokio::spawn(run(relay_url, connector, proxy, rx, ev_tx));
+        tokio::spawn(run(relay_url, connector, route, rx, ev_tx));
         Self {
             tx,
             events: ev_rx,
@@ -101,21 +107,23 @@ impl Submitter {
 async fn run(
     relay_url: String,
     connector: Connector,
-    proxy: Option<Proxy>,
+    route: Route,
     mut rx: mpsc::Receiver<ClientFrame>,
     events: mpsc::Sender<SubmitEvent>,
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        let reason = match session(
-            &relay_url,
-            connector.clone(),
-            proxy.as_ref(),
-            &mut rx,
-            &events,
-        )
-        .await
-        {
+        if route.isolates_connections() {
+            let wait = Duration::from_millis(rand::random_range(TOR_JITTER_MS));
+            debug!("anonymous submission connection in {wait:?}");
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            tokio::select! {
+                _ = &mut sleep => {}
+                _ = closed(&mut rx) => return,
+            }
+        }
+        let reason = match session(&relay_url, connector.clone(), &route, &mut rx, &events).await {
             Ok(Exit::Closed) => return,
             Ok(Exit::Refused) => {
                 let _ = events.send(SubmitEvent::Refused).await;
@@ -159,16 +167,11 @@ enum Exit {
 async fn session(
     relay_url: &str,
     connector: Connector,
-    proxy: Option<&Proxy>,
+    route: &Route,
     rx: &mut mpsc::Receiver<ClientFrame>,
     events: &mpsc::Sender<SubmitEvent>,
 ) -> anyhow::Result<Exit> {
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        open_websocket(relay_url, connector, proxy),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("connect timed out"))??;
+    let ws = open_relay(relay_url, connector, route).await?;
     let (mut sink, mut stream) = ws.split();
     let nonce = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut stream)).await {
         Ok(Ok(ServerFrame::Challenge { nonce, .. })) => nonce,

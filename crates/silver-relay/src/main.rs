@@ -81,6 +81,23 @@ struct Args {
     #[arg(long, env = "SILVER_RELAY_CONNECTIONS_PER_ADDRESS", default_value_t = Policy::default().connections_per_address)]
     connections_per_address: u32,
 
+    /// A file of client addresses that many people share, one to a line
+    /// (`#` starts a comment): Tor exit addresses, or 127.0.0.1 when the
+    /// relay is an onion service. They get the caps below instead of the
+    /// per-address ones. The relay reads the file again within a minute
+    /// of a change and fetches nothing itself; fill it from a cron job.
+    #[arg(long, env = "SILVER_RELAY_SHARED_ADDRESSES")]
+    shared_addresses: Option<PathBuf>,
+
+    /// Open connections one shared address may hold at once. Its upload,
+    /// mailbox address and pairing budgets grow in step with it.
+    #[arg(long, env = "SILVER_RELAY_SHARED_CONNECTIONS_PER_ADDRESS", default_value_t = Policy::default().connections_per_shared_address)]
+    shared_connections_per_address: u32,
+
+    /// New identities all shared addresses together may register per hour.
+    #[arg(long, env = "SILVER_RELAY_SHARED_REGISTRATIONS_PER_HOUR", default_value_t = Policy::default().shared_registrations_per_hour)]
+    shared_registrations_per_hour: u32,
+
     /// Open connections in total.
     #[arg(long, env = "SILVER_RELAY_MAX_CONNECTIONS", default_value_t = Policy::default().max_connections)]
     max_connections: u32,
@@ -515,6 +532,14 @@ async fn run_admin(socket: PathBuf, action: AdminAction) -> anyhow::Result<()> {
                 s.counters.slow_closed,
                 s.anonymous_submissions
             );
+            if s.counters.shared_addresses > 0 {
+                println!(
+                    "shared addresses: {}; refused there: {} connections, {} registrations",
+                    s.counters.shared_addresses,
+                    s.counters.refused_shared_connections,
+                    s.counters.refused_shared_registrations
+                );
+            }
             println!(
                 "store: {} identities ({} linked devices, {} revoked), {} messages in {} mailboxes ({}), {} files ({})",
                 s.stats.bundles,
@@ -782,6 +807,9 @@ async fn main() -> anyhow::Result<()> {
         group_mailbox_mib: args.max_group_mailbox_mib,
         pairings_per_hour: args.pairings_per_hour,
         max_pairings: args.max_pairings,
+        shared_addresses: args.shared_addresses.clone(),
+        connections_per_shared_address: args.shared_connections_per_address,
+        shared_registrations_per_hour: args.shared_registrations_per_hour,
         ..Policy::default()
     };
     if policy.require_bound_auth {
@@ -860,6 +888,22 @@ async fn main() -> anyhow::Result<()> {
         );
         state
     };
+    // A bad file stops the relay here rather than running with no shared
+    // addresses: an operator who named one expects its caps to hold.
+    if let Some(path) = &policy.shared_addresses {
+        let count = state.reload_shared_addresses()?.unwrap_or_default();
+        info!(
+            "shared addresses: {count} from {}; {} connections each, {} registrations an hour between them",
+            path.display(),
+            policy.connections_per_shared_address,
+            policy.shared_registrations_per_hour
+        );
+        tokio::spawn(silver_relay::watch_shared_addresses(
+            state.clone(),
+            Duration::from_secs(60),
+        ));
+    }
+
     // After the store is open, so this is the policy in force and not the
     // one the command line asked for: an operator can set or clear the
     // token at runtime (`admin invite`), and that is what the relay obeys.

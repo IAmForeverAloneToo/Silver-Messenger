@@ -5,9 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# zbus 6, the session bus on Linux, needs 1.89; the protocol and the
-# relay stay at the workspace's version.
-rust-version = "1.89"
+# zbus 6, the session bus on Linux, needs 1.89, and Arti (the `tor`
+# feature) 1.92; the protocol and the relay stay at the workspace's
+# version.
+rust-version = "1.92"
+
+[features]
+# Built-in Tor: Arti in the client (silver-client's `tor`). Off for
+# `cargo build`; the release builds of `silver` turn it on.
+tor = ["silver-client/tor"]
 
 [[bin]]
 name = "silver"

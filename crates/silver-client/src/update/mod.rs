@@ -6,11 +6,12 @@
 //! the `update-check` setting says to.
 //!
 //! Requests are plain HTTP/1.0 `GET`s over the same TLS configuration the
-//! relay connection uses (the system trust store, extra roots, an HTTP or
-//! SOCKS5 proxy), minus the relay's key pins, which belong to the relay
-//! alone. Reaching the release host directly from a machine whose relay
-//! traffic goes over Tor would say plainly that this address runs Silver
-//! Messenger, which is the one thing the proxy is there to prevent.
+//! relay connection uses (the system trust store, extra roots, the same
+//! route: an HTTP or SOCKS5 proxy, or built-in Tor), minus the relay's key
+//! pins, which belong to the relay alone. Reaching the release host
+//! directly from a machine whose relay traffic goes over Tor would say
+//! plainly that this address runs Silver Messenger, which is the one thing
+//! the route is there to prevent.
 //!
 //! What an update is checked against, in order, before anything on disk
 //! is touched (docs/design/updates.md):
@@ -37,9 +38,8 @@ use anyhow::{Context, bail};
 use rustls_pki_types::ServerName;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
-use crate::proxy::Proxy;
+use crate::route::Route;
 use crate::tls::{ConnectOptions, tls_config};
 
 /// Where the newest release is described.
@@ -140,6 +140,9 @@ impl Release {
 /// Fetch the newest release from `api_url` (normally [`RELEASES_API`]; a
 /// test points it elsewhere).
 pub async fn latest_release(api_url: &str, options: &ConnectOptions) -> anyhow::Result<Release> {
+    // Tor's first start fetches the network directory; the clock starts
+    // once it has it.
+    Route::from_options(options)?.ready().await?;
     tokio::time::timeout(TIMEOUT, fetch(api_url, options))
         .await
         .map_err(|_| anyhow::anyhow!("no answer from {api_url} within {TIMEOUT:?}"))?
@@ -160,6 +163,7 @@ pub async fn release_by_tag(
         bail!("{tag:?} is not a version");
     }
     let url = api_template.replace("{tag}", tag);
+    Route::from_options(options)?.ready().await?;
     tokio::time::timeout(TIMEOUT, fetch(&url, options))
         .await
         .map_err(|_| anyhow::anyhow!("no answer from {url} within {TIMEOUT:?}"))?
@@ -213,12 +217,9 @@ async fn get(
     let origin = split_https_url(&url)?.0;
     for _ in 0..=MAX_REDIRECTS {
         let (host, port, path) = split_https_url(&url)?;
-        let stream = match options.proxy.as_deref() {
-            Some(proxy) => Proxy::parse(proxy)?.connect(&host, port).await?,
-            None => TcpStream::connect((host.as_str(), port))
-                .await
-                .with_context(|| format!("connecting to {host}:{port}"))?,
-        };
+        let route = Route::from_options(options)?;
+        route.ready().await?;
+        let stream = route.connect(&host, port).await?;
         // The relay's pins are for the relay; here only the chain counts.
         let config = Arc::new(tls_config(options, &[])?);
         let name = ServerName::try_from(host.clone()).context("host name")?;
@@ -234,6 +235,9 @@ async fn get(
              Connection: close\r\n\r\n"
         );
         tls.write_all(request.as_bytes()).await?;
+        // A Tor stream holds what is written until it is flushed; without
+        // this the request would never leave, and the server would close.
+        tls.flush().await?;
 
         let head = read_headers(&mut tls).await?;
         let status = head.status;

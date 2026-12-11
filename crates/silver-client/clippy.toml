@@ -1,0 +1,18 @@
+# Every connection this crate makes is opened in src/route.rs, along the
+# route the person chose: straight, through a proxy, or through built-in
+# Tor. A socket opened anywhere else would step around that route, and
+# around Tor with it, so the ways of opening one are refused here and
+# allowed by name only in route.rs and in the proxy's own connection to
+# the proxy. Tests that run servers and raw relay clients allow them file
+# by file.
+disallowed-methods = [
+    { path = "tokio::net::TcpStream::connect", reason = "connect along crate::route::Route" },
+    { path = "tokio::net::TcpSocket::connect", reason = "connect along crate::route::Route" },
+    { path = "tokio::net::lookup_host", reason = "names are resolved along the route, never locally" },
+    { path = "std::net::TcpStream::connect", reason = "connect along crate::route::Route" },
+    { path = "std::net::TcpStream::connect_timeout", reason = "connect along crate::route::Route" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "names are resolved along the route, never locally" },
+    { path = "tokio_tungstenite::connect_async", reason = "open the relay with connection::open_relay" },
+    { path = "tokio_tungstenite::connect_async_with_config", reason = "open the relay with connection::open_relay" },
+    { path = "tokio_tungstenite::connect_async_tls_with_config", reason = "open the relay with connection::open_relay" },
+]

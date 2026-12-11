@@ -161,6 +161,16 @@ pub struct Config {
     /// `HTTPS_PROXY` (else `ALL_PROXY`) from the environment is used.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Reach the relay, and the release host, through the built-in Tor
+    /// client (`crate::tor`) instead. Off unless the person turns it on.
+    /// With it on nothing connects any other way: not directly, not
+    /// through `proxy` or the environment's, and a build without
+    /// built-in Tor connects to nothing at all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tor: bool,
+    /// Bridges, and the transport program they need, for built-in Tor.
+    #[serde(default, skip_serializing_if = "crate::tor::TorSettings::is_empty")]
+    pub tor_settings: crate::tor::TorSettings,
     /// Pins for the relay's TLS public key (`sha256:<hex>`); with any set,
     /// a `wss://` connection whose chain carries none of them is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -364,6 +374,8 @@ impl Default for Config {
             relay_url: None,
             ca_cert: None,
             proxy: None,
+            tor: false,
+            tor_settings: Default::default(),
             relay_pins: Vec::new(),
             secure_hosts: Vec::new(),
             relay_features: BTreeMap::new(),

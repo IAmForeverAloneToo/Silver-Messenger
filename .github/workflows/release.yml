@@ -98,7 +98,9 @@ jobs:
           # up in the binary, so anyone can rebuild the commit and compare.
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export RUSTFLAGS="--remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-          cargo auditable build --release --locked --workspace --target "${{ matrix.target }}"
+          # `silver` with the built-in Tor, off until a person turns it on;
+          # the relay does not depend on the client, so it is built without.
+          cargo auditable build --release --locked --workspace --features silver-tui/tor --target "${{ matrix.target }}"
 
       # Signing (docs/design/distribution.md, section 3): with the secrets,
       # both executables are signed (and, on macOS, notarised); with none,
@@ -206,7 +208,7 @@ jobs:
         shell: bash
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          cargo cyclonedx --format json --describe binaries --target "${{ matrix.target }}" --target-in-filename --all
+          cargo cyclonedx --format json --describe binaries --target "${{ matrix.target }}" --target-in-filename --all --features silver-tui/tor
           find crates -name '*.cdx.json' -print
 
       - name: Package
@@ -240,7 +242,7 @@ jobs:
             printf 'toolchain: %s\n' "$(rustc --version)"
             printf 'source-date-epoch: %s\n' "$(git log -1 --format=%ct)"
             printf 'rustflags: --remap-path-prefix=<workspace>=/src --remap-path-prefix=<cargo home>=/cargo\n'
-            printf 'command: cargo auditable build --release --locked --workspace --target %s\n' "${{ matrix.target }}"
+            printf 'command: cargo auditable build --release --locked --workspace --features silver-tui/tor --target %s\n' "${{ matrix.target }}"
           } > "dist/$name/BUILD-INFO.txt"
           # The SBOMs go inside the archive. They used to be published
           # loose beside it as well, which was ten more rows on every

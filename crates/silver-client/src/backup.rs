@@ -88,14 +88,19 @@ impl BackedUpGroup {
 }
 
 /// The settings a backup carries: the person's choices, not this
-/// computer's. Left out: where a CA file or the downloads are, how the
-/// directory is protected, the message numbering, the backup plan, and
-/// how previews are drawn, which follows this computer's terminal.
+/// computer's. Left out: where a CA file or the downloads are, where a
+/// Tor transport program is installed, how the directory is protected,
+/// the message numbering, the backup plan, and how previews are drawn,
+/// which follows this computer's terminal.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub relay_url: Option<String>,
     pub proxy: Option<String>,
+    /// Built-in Tor on, and its bridges (1.2.0): a restore must not bring
+    /// someone who reached the relay only through Tor back to it directly.
+    pub tor: bool,
+    pub tor_bridges: Vec<String>,
     pub relay_pins: Vec<String>,
     pub secure_hosts: Vec<String>,
     pub relay_features: BTreeMap<String, Vec<String>>,
@@ -118,6 +123,8 @@ impl Settings {
         Self {
             relay_url: c.relay_url.clone(),
             proxy: c.proxy.clone(),
+            tor: c.tor,
+            tor_bridges: c.tor_settings.bridges.clone(),
             relay_pins: c.relay_pins.clone(),
             secure_hosts: c.secure_hosts.clone(),
             relay_features: c.relay_features.clone(),
@@ -143,6 +150,15 @@ impl Settings {
     pub fn apply(self, c: &mut Config) {
         c.relay_url = self.relay_url.or(c.relay_url.take());
         c.proxy = self.proxy.or(c.proxy.take());
+        // Tor once chosen stays chosen: a backup that had it turns it on,
+        // and one that did not leaves this computer's choice alone.
+        if self.tor {
+            c.tor = true;
+            c.proxy = None;
+        }
+        if !self.tor_bridges.is_empty() {
+            c.tor_settings.bridges = self.tor_bridges;
+        }
         for pin in self.relay_pins {
             if !c.relay_pins.contains(&pin) {
                 c.relay_pins.push(pin);
@@ -789,6 +805,35 @@ mod tests {
         );
         assert_eq!(restored.send_epoch, None, "numbering starts afresh");
         assert!(restored.backup.is_none(), "a plan is this computer's");
+    }
+
+    /// Someone who reached the relay only through Tor is not brought back
+    /// to it directly by a restore: the setting and the bridges travel,
+    /// the transport program's path (this computer's) does not.
+    #[test]
+    fn built_in_tor_survives_a_restore() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = Store::open(source_dir.path()).unwrap();
+        source.load_or_create_identity().unwrap();
+        let mut config = source.load_config().unwrap();
+        config.tor = true;
+        config.tor_settings.bridges = vec!["192.0.2.1:443 0123456789ABCDEF".into()];
+        config.tor_settings.transport = Some("/usr/bin/lyrebird".into());
+        source.save_config(&config).unwrap();
+        let file = source_dir.path().join("backup.json");
+        export_backup_with(&source, &file, "pass", Kdf::fast(), false).unwrap();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target = Store::open(target_dir.path()).unwrap();
+        let mut here = target.load_config().unwrap();
+        here.proxy = Some("http://proxy.example:3128".into());
+        target.save_config(&here).unwrap();
+        import_backup(&target, read_backup(&file, "pass").unwrap(), false).unwrap();
+        let restored = target.load_config().unwrap();
+        assert!(restored.tor);
+        assert_eq!(restored.proxy, None, "Tor is the one route");
+        assert_eq!(restored.tor_settings.bridges, config.tor_settings.bridges);
+        assert_eq!(restored.tor_settings.transport, None);
     }
 
     #[test]

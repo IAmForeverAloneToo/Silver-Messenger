@@ -2,6 +2,10 @@
 //! two clients pair through an in-process relay, and the relay's side is
 //! driven with raw connections for what a client never does.
 
+// Test servers and raw relay clients open their own sockets; the rule
+// that every connection goes through the route is for the library.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -120,6 +120,8 @@ impl Proxy {
 
     /// Open a raw tunnel to `host:port` through the proxy.
     pub async fn connect(&self, host: &str, port: u16) -> anyhow::Result<TcpStream> {
+        // The connection to the proxy itself (see `route.rs`).
+        #[allow(clippy::disallowed_methods)]
         let mut stream = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .with_context(|| format!("connecting to proxy {}:{}", self.host, self.port))?;
@@ -309,6 +311,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // the test servers' own sockets
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};

@@ -5,9 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# zbus 6, the session bus on Linux, needs 1.89; the protocol and the
-# relay stay at the workspace's version.
-rust-version = "1.89"
+# zbus 6, the session bus on Linux, needs 1.89, and Arti (the `tor`
+# feature) 1.92; the protocol and the relay stay at the workspace's
+# version.
+rust-version = "1.92"
 
 [dependencies]
 silver-protocol = { workspace = true }
@@ -55,6 +56,15 @@ zune-jpeg = { workspace = true }
 zune-core = { workspace = true }
 gif = { workspace = true }
 image-webp = { workspace = true }
+# Built-in Tor, only with the `tor` feature (src/tor.rs).
+arti-client = { workspace = true, optional = true }
+tor-rtcompat = { workspace = true, optional = true }
+
+[features]
+# Built-in Tor (src/tor.rs). Off for `cargo build`; the release builds of
+# the `silver` binary turn it on. A build without it still reads settings
+# that ask for Tor, and then connects to nothing.
+tor = ["dep:arti-client", "dep:tor-rtcompat"]
 
 # The OS key store (src/keystore.rs): the native one on Windows and macOS,
 # the Secret Service over the session bus everywhere else.

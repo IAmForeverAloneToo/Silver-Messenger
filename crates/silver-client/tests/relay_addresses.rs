@@ -3,6 +3,10 @@
 //! address, what it holds, what it may not take the place of, and the
 //! limits on making and filling them.
 
+// Test servers and raw relay clients open their own sockets; the rule
+// that every connection goes through the route is for the library.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

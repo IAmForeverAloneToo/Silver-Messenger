@@ -29,8 +29,7 @@ use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::debug;
 
-use crate::connection::{Ws, WsStream, open_websocket, read_frame};
-use crate::proxy::Proxy;
+use crate::connection::{Ws, WsStream, open_relay, read_frame};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -43,7 +42,8 @@ const LIFETIME: Duration = Duration::from_secs(silver_protocol::pairing::PAIRING
 pub(crate) struct Route {
     pub(crate) relay_url: String,
     pub(crate) connector: Connector,
-    pub(crate) proxy: Option<Proxy>,
+    /// The way every connection of this client goes (`crate::route`).
+    pub(crate) way: crate::route::Route,
 }
 
 /// Which side to take.
@@ -108,17 +108,9 @@ async fn run(
 ) -> Result<Offer, String> {
     let host = url_host(&route.relay_url)
         .ok_or_else(|| "The relay URL has no host name to pair under.".to_owned())?;
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        open_websocket(
-            &route.relay_url,
-            route.connector.clone(),
-            route.proxy.as_ref(),
-        ),
-    )
-    .await
-    .map_err(|_| "Could not reach the relay in time.".to_owned())?
-    .map_err(|e| format!("Could not reach the relay: {e}"))?;
+    let ws = open_relay(&route.relay_url, route.connector.clone(), &route.way)
+        .await
+        .map_err(|e| format!("Could not reach the relay: {e}"))?;
     let (mut sink, mut stream) = ws.split();
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut stream)).await {
         Ok(Ok(ServerFrame::Challenge { .. })) => {}

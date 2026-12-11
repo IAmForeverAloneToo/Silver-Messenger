@@ -2,6 +2,9 @@
 # and dependency sources. Run locally with `cargo deny check`.
 
 [graph]
+# Every feature, so the optional built-in Tor (Arti, the `tor` feature)
+# the release `silver` binaries carry is checked with the rest.
+all-features = true
 targets = [
     "x86_64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
@@ -36,6 +39,21 @@ ignore = [
     # the pinned stable one in rust-toolchain.toml. There is no fixed 4.x.
     # Drop once OpenMLS moves to the dalek 3 generation.
     { id = "RUSTSEC-2026-0620", reason = "4.x AVX-512 backend needs nightly; every build here uses the pinned stable compiler" },
+    # rsa 0.9.10, timing of private-key operations (the Marvin attack).
+    # It comes in only with the built-in Tor (the `tor` feature), where
+    # Arti uses it to check the RSA signatures in Tor's directory
+    # documents and relay identities: public-key operations, with no
+    # private key anywhere for the timing to leak. No fixed 0.9 exists;
+    # drop once Arti moves to rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "Arti verifies RSA signatures only; no RSA private key exists in the client" },
+    # The SQLite bundled by libsqlite3-sys 0.35, a crafted database and
+    # -wal pair returning uninitialised memory. Only with the built-in Tor:
+    # Arti's directory cache is the one database it opens, in the client's
+    # own tor folder (owner-only), written by nobody but Arti itself, so no
+    # less trusted party can supply the pair. The fixed release needs
+    # rusqlite 0.38 or later, and openmls 0.9's storage crate holds the
+    # `links = "sqlite3"` slot at 0.37. Drop once either moves.
+    { id = "RUSTSEC-2026-0459", reason = "Arti's own directory cache in an owner-only folder; no file from anyone else is opened" },
 ]
 
 [licenses]
@@ -54,6 +72,12 @@ allow = [
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
     "AGPL-3.0-only",
+]
+# Public-domain dedications, each allowed for the one crate of the
+# built-in Tor's tree that uses it rather than for any new dependency.
+exceptions = [
+    { allow = ["Unlicense"], crate = "async_executors" },
+    { allow = ["CC0-1.0"], crate = "notify" },
 ]
 
 [bans]
@@ -74,6 +98,13 @@ allow = [
 # the 0.13 generation, and silver-key's PIN protocol, which runs at every
 # security-key unlock, is on 0.14, whose crypto-bigint 0.7 is the one
 # RUSTSEC-2026-0387 is fixed in.
+# Eighteen of the names come in with the built-in Tor (Arti, the `tor`
+# feature), which builds on other generations of crates this tree already
+# had (thiserror, toml, darling, itertools, windows-sys and their
+# companions): ctr, darling, darling_core, darling_macro, dirs,
+# downcast-rs, itertools, polyval, serde_spanned, strsim, synstructure,
+# thiserror, thiserror-impl, toml, toml_datetime, toml_edit, windows-sys
+# and winnow.
 multiple-versions = "deny"
 wildcards = "allow"
 skip = [
@@ -89,9 +120,15 @@ skip = [
 { name = "cpufeatures" },
 { name = "crypto-bigint" },
 { name = "crypto-common" },
+{ name = "ctr" },
 { name = "curve25519-dalek" },
+{ name = "darling" },
+{ name = "darling_core" },
+{ name = "darling_macro" },
 { name = "der" },
 { name = "digest" },
+{ name = "dirs" },
+{ name = "downcast-rs" },
 { name = "ed25519" },
 { name = "ed25519-dalek" },
 { name = "elliptic-curve" },
@@ -103,24 +140,36 @@ skip = [
 { name = "hkdf" },
 { name = "hmac" },
 { name = "inout" },
+{ name = "itertools" },
 { name = "nom" },
 { name = "p256" },
 { name = "pkcs8" },
 { name = "poly1305" },
+{ name = "polyval" },
 { name = "primeorder" },
 { name = "rand" },
 { name = "rand_chacha" },
 { name = "rand_core" },
 { name = "sec1" },
+{ name = "serde_spanned" },
 { name = "sha1" },
 { name = "sha2" },
 { name = "signature" },
 { name = "spki" },
+{ name = "strsim" },
 { name = "syn" },
+{ name = "synstructure" },
+{ name = "thiserror" },
+{ name = "thiserror-impl" },
 { name = "tokio-tungstenite" },
+{ name = "toml" },
+{ name = "toml_datetime" },
+{ name = "toml_edit" },
 { name = "tungstenite" },
 { name = "universal-hash" },
 { name = "webpki-roots" },
+{ name = "windows-sys" },
+{ name = "winnow" },
 { name = "x25519-dalek" },
 ]
 

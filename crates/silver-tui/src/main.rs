@@ -27,7 +27,7 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use silver_client::{
     Client, ConnectOptions, DEFAULT_RELAY_URL, InviteLink, Pin, Protection, Proxy, SessionStore,
-    Store, VaultError, keystore,
+    Store, Tor, VaultError, keystore,
 };
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
@@ -58,6 +58,31 @@ struct Args {
     /// every user of the computer.
     #[arg(long, env = "SILVER_PROXY")]
     proxy: Option<String>,
+
+    /// Reach the relay, and the releases page, through the built-in Tor
+    /// client: no Tor to install, and a circuit of its own for each
+    /// connection. Remembered until --no-tor. With it on nothing connects
+    /// any other way, and a build without built-in Tor connects to
+    /// nothing.
+    #[arg(long, conflicts_with = "no_tor")]
+    tor: bool,
+
+    /// Stop using built-in Tor. Remembered.
+    #[arg(long)]
+    no_tor: bool,
+
+    /// A bridge for built-in Tor, for a network that blocks Tor: a line as
+    /// bridges.torproject.org hands them out. Give it once per bridge; the
+    /// bridges given replace the remembered ones, and `--tor-bridge none`
+    /// forgets them.
+    #[arg(long = "tor-bridge", value_name = "LINE")]
+    tor_bridges: Vec<String>,
+
+    /// The pluggable transport program the bridges need, installed
+    /// separately: lyrebird (obfs4), snowflake-client. Remembered;
+    /// `--tor-transport none` forgets it.
+    #[arg(long, value_name = "PATH")]
+    tor_transport: Option<PathBuf>,
 
     /// Pin the relay's TLS public key (sha256:<hex>, as --print-pin shows
     /// it): a wss:// connection is refused unless the relay presents a
@@ -406,9 +431,6 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
     let args = Args::parse();
     let mut secrets = secrets;
     secrets.keep = args.keep_passphrase;
-    // Kept for the release check further down: settling the relay
-    // settings below consumes these fields.
-    let (cli_proxy, cli_ca_cert) = (args.proxy.clone(), args.ca_cert.clone());
 
     if args.data_dir.is_none() {
         Store::migrate_legacy_dir();
@@ -632,6 +654,10 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
     if args.relay.is_some()
         || args.ca_cert.is_some()
         || args.proxy.is_some()
+        || args.tor
+        || args.no_tor
+        || !args.tor_bridges.is_empty()
+        || args.tor_transport.is_some()
         || args.pin.is_some()
         || args.invite.is_some()
         || args.no_keystore
@@ -645,10 +671,39 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
         if let Some(ca_cert) = args.ca_cert {
             config.ca_cert = Some(ca_cert);
         }
+        if args.no_tor {
+            config.tor = false;
+        }
+        if args.tor {
+            // Tor is the route now; a proxy kept alongside would be a
+            // second one.
+            config.tor = true;
+            config.proxy = None;
+        }
         if let Some(proxy) = args.proxy {
+            // Never a way round Tor: SILVER_PROXY in a shell profile must
+            // not quietly turn it off.
+            if config.tor {
+                bail!(
+                    "built-in Tor is on, so no proxy is used: turn Tor off first (--no-tor) \
+                     to reach the relay through {}",
+                    Proxy::parse(&proxy).map(|p| p.host).unwrap_or_default()
+                );
+            }
             Proxy::parse(&proxy)?;
             config.proxy = Some(proxy);
         }
+        if !args.tor_bridges.is_empty() {
+            config.tor_settings.bridges = if args.tor_bridges.iter().any(|b| b == "none") {
+                Vec::new()
+            } else {
+                args.tor_bridges.clone()
+            };
+        }
+        if let Some(path) = args.tor_transport {
+            config.tor_settings.transport = (path.as_os_str() != "none").then_some(path);
+        }
+        config.tor_settings.validate()?;
         if let Some(pin) = args.pin {
             let pin = Pin::parse(&pin)?.to_hex();
             if !config.relay_pins.contains(&pin) {
@@ -702,12 +757,24 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
         .map(|p| Pin::parse(p))
         .collect::<anyhow::Result<Vec<_>>>()
         .context("relay_pins in config.json")?;
-    let proxy = config.proxy.clone().or_else(Proxy::url_from_env);
+    // One route for everything this run connects to. With built-in Tor
+    // on, neither the remembered proxy nor the environment's is used.
+    let (proxy, tor) = if config.tor {
+        let tor = Tor::start(
+            &silver_client::tor::state_dir(&data_dir),
+            &config.tor_settings,
+        )
+        .context("starting built-in Tor")?;
+        (None, Some(tor))
+    } else {
+        (config.proxy.clone().or_else(Proxy::url_from_env), None)
+    };
 
     if args.print_pin {
         let options = ConnectOptions {
             extra_ca_certs: config.ca_cert.iter().cloned().collect(),
             proxy,
+            tor,
             ..Default::default()
         };
         let observed = silver_client::observe_relay(&relay_url, &options).await?;
@@ -763,6 +830,7 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
         anyhow::Ok(ConnectOptions {
             extra_ca_certs: config.ca_cert.iter().cloned().collect(),
             proxy: proxy.clone(),
+            tor: tor.clone(),
             pins: pins.clone(),
             outbox_store: Some(store.clone()),
             invite_token: config.invite_token.clone(),
@@ -814,7 +882,14 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
     // than appearing over a conversation -- and it is capped short,
     // because nobody turned this on to wait for it.
     let mut newer_release = if config.update_check {
-        let options = release_options(cli_proxy, cli_ca_cert, &data_dir, &mut secrets)?;
+        // The way the relay connection goes, which the flags of this run
+        // have already settled.
+        let options = ConnectOptions {
+            extra_ca_certs: config.ca_cert.iter().cloned().collect(),
+            proxy: proxy.clone(),
+            tor: tor.clone(),
+            ..Default::default()
+        };
         let today = jiff::ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -853,6 +928,7 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
             theme::Theme::named(theme),
             at_rest.clone(),
         )?;
+        app.tor = tor.clone();
         if let Some(release) = newer_release.take() {
             app.offer_update(release);
         }
@@ -916,17 +992,20 @@ async fn run(secrets: EnvSecrets) -> anyhow::Result<()> {
 /// thing the proxy is there to prevent. When the settings name a proxy
 /// and the directory cannot be read to find out (it is locked), the
 /// request is refused rather than made in the clear.
+///
+/// Built-in Tor, remembered or asked for with --tor, starts here for the
+/// one request and is the only way it goes.
 pub(crate) fn release_options(
-    proxy: Option<String>,
-    ca_cert: Option<PathBuf>,
+    args: &Args,
     data_dir: &Path,
     secrets: &mut EnvSecrets,
 ) -> anyhow::Result<ConnectOptions> {
+    let (proxy, ca_cert) = (args.proxy.clone(), args.ca_cert.clone());
     // Reading the settings means opening the data directory, so a
     // protected one asks for its passphrase here as it would anywhere
     // else; --proxy on the command line answers the question without it.
-    let (stored_proxy, stored_ca) = if proxy.is_some() {
-        (None, None)
+    let (stored_proxy, stored_ca, stored_tor) = if proxy.is_some() && !args.tor {
+        (None, None, None)
     } else {
         let mut store = Store::open(data_dir)?;
         open_protected(&mut store, secrets).context(
@@ -934,10 +1013,24 @@ pub(crate) fn release_options(
              unlock it, or pass --proxy",
         )?;
         let config = store.load_config()?;
-        (config.proxy, config.ca_cert)
+        let tor = (args.tor || (config.tor && !args.no_tor)).then_some(config.tor_settings);
+        (config.proxy, config.ca_cert, tor)
     };
+    let extra_ca_certs = ca_cert.into_iter().chain(stored_ca).collect();
+    if let Some(settings) = stored_tor {
+        if proxy.is_some() {
+            bail!("built-in Tor is on, so no proxy is used: turn Tor off first (--no-tor)");
+        }
+        let tor = Tor::start(&silver_client::tor::state_dir(data_dir), &settings)
+            .context("starting built-in Tor")?;
+        return Ok(ConnectOptions {
+            extra_ca_certs,
+            tor: Some(tor),
+            ..Default::default()
+        });
+    }
     Ok(ConnectOptions {
-        extra_ca_certs: ca_cert.into_iter().chain(stored_ca).collect(),
+        extra_ca_certs,
         proxy: proxy.or(stored_proxy).or_else(Proxy::url_from_env),
         ..Default::default()
     })
@@ -960,7 +1053,7 @@ async fn check_release(
     use silver_client::update::{RELEASES_API, compare, latest_release};
     use std::cmp::Ordering;
 
-    let options = release_options(args.proxy.clone(), args.ca_cert.clone(), data_dir, secrets)?;
+    let options = release_options(args, data_dir, secrets)?;
     let current = env!("CARGO_PKG_VERSION");
     let release = latest_release(RELEASES_API, &options)
         .await
