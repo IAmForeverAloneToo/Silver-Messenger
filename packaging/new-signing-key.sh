@@ -3,7 +3,7 @@
 #
 # What a release signature is for: the client checks an update against it
 # before it replaces itself (docs/design/updates.md), and a person checks
-# a download against it (README, "Verifying a release"). Both check
+# a download against it (docs/INSTALL.md, "Verifying a release"). Both check
 # against `minisign.pub` in this repository, so the key made here is the
 # one everything trusts.
 #

@@ -51,6 +51,28 @@ The releases, newest first; each version links to its entry.
 | [0.2.0](#020---2026-09-04) | 2026-09-04 | Phase 2: the trust model completed |
 | [0.1.0](#010---2026-09-04) | 2026-09-04 | First tagged release |
 
+## Unreleased
+
+The documents, reorganised: the README is a short front door with a
+screenshot, and what it held moved into documents of its own.
+
+### Changed
+
+- The README introduces the project, shows the client, and links out.
+  Installing, verifying and updating moved to `docs/INSTALL.md`; using
+  the client to `docs/GUIDE.md`; the command table, the keys and the
+  options to `docs/COMMANDS.md`, which now lists every command (`/cover`,
+  `/log`, `/rekey`, `/rotate`, `/revoke` and `/update` were missing) and
+  `--account`; pins, proxies and Tor to `docs/NETWORK.md`; what protects
+  a message and the crates to `docs/HOW_IT_WORKS.md`. `docs/README.md`
+  indexes every document.
+- The README's screenshot is drawn from the real client by
+  `tests/tui/screenshot.py`.
+- The FAQ, the operator's guide and the threat model no longer say the
+  relay sees who every message is for, or that every group message is
+  one envelope per member: mailbox addresses (1.0.0) and group mailboxes
+  (1.1.0) changed both.
+
 ## 1.2.0 - 2026-12-11
 
 Received files show what they are, and pictures are drawn in the chat;

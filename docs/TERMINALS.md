@@ -105,7 +105,8 @@ with `UPDATE_SNAPSHOTS=1 cargo test -p silver-tui`.
 
 ## Screen readers
 
-Reader mode (`silver --reader`; README, "Reader mode") is what a screen
+Reader mode (`silver --reader`;
+[GUIDE.md](GUIDE.md#reader-mode-and-accessibility)) is what a screen
 reader is meant to read: whole lines arriving at the bottom of the
 terminal, in order, with nothing decorative in them. What can be checked
 without a screen reader is checked in CI: `tests/tui/test_reader.py` runs

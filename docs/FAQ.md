@@ -1,8 +1,8 @@
 # Questions people ask first
 
 Short answers, for people who want to use Silver Messenger rather than
-build it. The long answers are in the README (how to use it), the
-threat model (`docs/THREAT_MODEL.md`: what it protects against and what
+build it. The long answers are in the guide (`docs/GUIDE.md`: how to
+use it), the threat model (`docs/THREAT_MODEL.md`: what it protects against and what
 it does not) and the operator's guide (`docs/OPERATING.md`: running a
 relay). Where an answer here and one of those documents differ, the
 document is right and this page needs a fix.
@@ -57,9 +57,11 @@ groups of people want to talk, they use the same relay.
 
 ## What does the relay see?
 
-Envelopes: who a message is for, when it was sent, and its size, which
-the client rounds up so that a short message and a long one look alike.
-Not the text, not the files, not who reacted to what, not who is in a
+Envelopes: when each was sent, and its size, which the client rounds up
+so that a short message and a long one look alike. Between contacts, an
+envelope is addressed to a private mailbox address rather than to your
+id, so the relay's records do not say who it is for; the first message
+to someone new still goes to their id. Not the text, not the files, not who reacted to what, not who is in a
 group; every message is encrypted on your computer and decrypted on the
 other person's, and a group message looks to the relay like ordinary
 messages to people. The relay's operator can refuse to serve you (ban
@@ -76,7 +78,7 @@ nothing to install, and `silver --no-tor` turns it off again. With Tor on
 the relay sees a Tor exit's address instead of yours, and nobody on your
 network sees which relay you use. If Tor cannot connect, neither does
 the client: it never quietly goes around Tor. On a network that blocks
-Tor, the README ("Pins and proxies") says how to give it bridges. A Tor
+Tor, `docs/NETWORK.md` says how to give it bridges. A Tor
 you already run works too, through `--proxy socks5://127.0.0.1:9050`
 (9150 for Tor Browser). Tor hides where you are, not what the relay
 already cannot read; the threat model says what it changes.
@@ -253,7 +255,7 @@ on, because a check on a timer tells the release host your address and
 when you use the program.
 
 Releases are also on the releases page and through the package managers
-the README lists; each carries checksums, a signature and a provenance
+`docs/INSTALL.md` lists; each carries checksums, a signature and a provenance
 attestation you can check by hand. Clients and relays of different
 versions talk to each other with what both understand, and a feature that
 needs a newer relay says so in the client (groups and devices need a

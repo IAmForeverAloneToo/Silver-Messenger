@@ -38,7 +38,7 @@ all. The gaps that matter are listed at the end with what closes them.
 | 1.1.2 Threat modelling | Met | [THREAT_MODEL.md](THREAT_MODEL.md), kept in step with the code; every Phase 6 item updated it. |
 | 1.1.3 Security in user stories | Met | ROADMAP items state the attacker and the property gained before the work; Phase 6 is entirely such items. |
 | 1.1.4 Trust boundaries documented | Met | The threat model's actors and the protocol's "what the relay sees" sections. |
-| 1.1.5 High-level architecture | Met | README (crates, data flow), PROTOCOL.md section 1 and 7. |
+| 1.1.5 High-level architecture | Met | [HOW_IT_WORKS.md](HOW_IT_WORKS.md) (crates, data flow), PROTOCOL.md section 1 and 7. |
 | 1.1.6 Centralised, reusable security controls | Met | All cryptography lives in `silver-protocol`; the relay and client contain none of their own. Limits and caps are constants in one place per crate. |
 | 1.1.7 Secure coding checklist | Partly | Conventions are enforced by tooling (`forbid(unsafe_code)` in every crate but the terminal binary, which has one documented exception; clippy; deny), not written as a checklist. |
 | 1.2.1 Low-privilege accounts per component | Met | The relay runs as its own system user under a hardened systemd unit (`deploy/silver-relay.service`: `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `StateDirectoryMode=0700`). |
@@ -179,7 +179,7 @@ V6 and the threat model.
 | 8.2.x Client-side (browser) data protection | N/A | |
 | 8.3.1 Sensitive data not in URLs | Met | There are no URLs with data. |
 | 8.3.2 Users can remove or export their data | Met | `--export-backup` (identity and contacts, and with `--with-history` the history with each contact, under its own passphrase); deleting the data directory removes everything local; the relay drops mailboxes after 30 days and holds nothing else about a user but the bundle. There is no remote "delete my identity from the relay" yet. |
-| 8.3.3 Users told what is collected | Met | The threat model, in the README's first paragraph. The client collects nothing; the releases page is asked only on `silver update`, or once a day under `update_check`, which is off unless turned on, and the README's "Updating" says what each tells the release host. |
+| 8.3.3 Users told what is collected | Met | The threat model, linked from the README's Security section. The client collects nothing; the releases page is asked only on `silver update`, or once a day under `update_check`, which is off unless turned on, and [INSTALL.md](INSTALL.md#updating) says what each tells the release host. |
 | 8.3.4 Sensitive data identified and protected | Met | Asset table; encryption at rest; sealed sender. |
 | 8.3.6 Sensitive data in memory wiped | Met | `Zeroize`/`ZeroizeOnDrop` on keys, session state, passphrases and plaintext buffers. |
 | 8.3.7 Encrypted at rest | Met | As 6.1.1. |
@@ -205,7 +205,7 @@ V6 and the threat model.
 | 10.1.1 Code analysis | Partly | clippy, `cargo audit`, `cargo deny`, fuzzing, the OpenSSF Scorecard; no dedicated malicious-code analysis. |
 | 10.2.1 No unauthorised phone-home | Met | The client contacts its relay and, only on `/update` or `silver update` (or its older name `--check-release`), GitHub's releases API; nothing else, ever. The `update_check` setting (0.12.0) makes that request once a day at start, and it is off unless turned on, for the reason the threat model gives: a check on a timer reveals an address, a program and the times it is used. Verified in tests that the client makes no other connections. |
 | 10.2.2 No data collection | Met | None. |
-| 10.2.3 No backdoors, undocumented modes | Met | Every flag is documented (`--help`, README); `--log-ids` and `--submit-authenticated` are the only "less private" modes and say so. |
+| 10.2.3 No backdoors, undocumented modes | Met | Every flag is documented (`--help`, [COMMANDS.md](COMMANDS.md)); `--log-ids` and `--submit-authenticated` are the only "less private" modes and say so. |
 | 10.3.1 Auto-update with signature checks | Met | Nothing is installed unasked. `/update` in the client, or `silver update` (0.12.0) from a shell, checks the download against the release API's digest, against `SHA256SUMS`, against the project's signature over it with the key compiled in from `minisign.pub`, and against the binary's own `--version` before the swap; a build without the key refuses to update (`docs/design/updates.md`). |
 | 10.3.2 Integrity of third-party code | Met | `Cargo.lock`, `cargo deny` sources allowlist (crates.io only), `cargo auditable` embeds the tree, SBOM per binary. |
 | 10.3.3 Subdomain takeover | N/A | |

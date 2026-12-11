@@ -2,7 +2,7 @@
 
 What a release of Silver Messenger carries, how to check a download
 before running it, how to rebuild a release and compare, and how a
-release is made and signed. Installing is in the README; running a
+release is made and signed. Installing is in [INSTALL.md](INSTALL.md); running a
 relay from a release is in [OPERATING.md](OPERATING.md); what the
 signature and the attestation defend against, and what they do not, is
 the threat model's *Supply chain* section
@@ -62,8 +62,8 @@ gh attestation verify oci://ghcr.io/iamforeveralonetoo/silver-relay:<version> --
 ```
 
 `silver update` runs the first three checks itself, against the key
-compiled into the client, before it replaces the running binary; the
-README's *Updating* section says what it does.
+compiled into the client, before it replaces the running binary;
+[INSTALL.md](INSTALL.md#updating) says what it does.
 
 ## Reproducing a build
 

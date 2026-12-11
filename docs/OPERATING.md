@@ -32,9 +32,10 @@ Contents:
 The relay stores and forwards. It holds each identity's signed key bundle
 and prekeys (all public), the queued envelopes for each recipient
 (ciphertext the relay cannot open), encrypted file chunks on deposit, the
-bans and settings an administrator made, and counters. It sees who a
-message is for, when it arrived and roughly how big it is, and the
-address of the connection that brought it; it cannot read a message,
+bans and settings an administrator made, and counters. It sees which
+mailbox a message is for (a device's id, or between contacts a random
+address that names nobody), when it arrived and roughly how big it is,
+and the address of the connection that brought it; it cannot read a message,
 forge one, or impersonate a user. From 0.9.0 a person may run several
 devices; each is one more identity to the relay, with its own mailbox
 and keys, named in the person's bundle, and the relay keeps the signed
@@ -254,8 +255,8 @@ below; the rest:
    </dev/null | openssl x509 -pubkey -noout | openssl pkey -pubin -outform
    der | openssl dgst -sha256` gives the key's pin; put it where your
    users can find it, so they can `silver --pin` it and stop trusting
-   every certificate authority on their machine (README, "Pinning the
-   relay's key").
+   every certificate authority on their machine
+   ([NETWORK.md](NETWORK.md#pinning-the-relays-key)).
 8. **Backups.** The timer takes one every night into
    `/var/lib/silver-relay/backups`. Copy them off the host, encrypted;
    restore one into a scratch directory once to see that it works

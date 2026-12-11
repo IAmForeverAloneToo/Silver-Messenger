@@ -1438,8 +1438,9 @@ watching live can match addresses to devices by network address and
 timing, as above, unless the client goes through Tor; requests, first
 contact, linking and older contacts stay on ids; addresses are not yet
 rotated, so one address gathers its whole conversation's history of
-sizes and times; and groups still fan out one envelope per member
-device, so a group's membership shows in its bursts.
+sizes and times; and in a group, members whose clients do not read
+the group mailbox (protocol section 13.11) are still sent one envelope
+each, so their part of the membership shows in its bursts.
 
 **Post-quantum ratchet steps.** Closed for v4 sessions (roadmap item
 41): every ratchet step does an ML-KEM step. A v2 session (older peer or

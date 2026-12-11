@@ -4,7 +4,11 @@ Silver Messenger is a terminal messenger with a relay of its own. The
 documents are as much the product as the code; read the one your
 change touches first:
 
-* [README.md](README.md): what it does and how to use it.
+* [README.md](README.md): what it is and how to start;
+  [docs/README.md](docs/README.md) indexes everything else.
+* [docs/GUIDE.md](docs/GUIDE.md) and
+  [docs/COMMANDS.md](docs/COMMANDS.md): how to use the client, and
+  every command, key and option.
 * [docs/PROTOCOL.md](docs/PROTOCOL.md): the wire.
 * [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md): what it protects
   against and what it does not.
@@ -117,8 +121,8 @@ screen must show rather than sleeping.
    in `PROTOCOL.md` how older clients and relays fare; a change to what
    is stored says in `UPGRADING.md` what a rollback leaves; a change to
    what is promised says so in `THREAT_MODEL.md`; every change people
-   would notice goes in `CHANGELOG.md` under "Unreleased", and in the
-   README where the README describes it.
+   would notice goes in `CHANGELOG.md` under "Unreleased", and in
+   `docs/GUIDE.md` or `docs/COMMANDS.md` where they describe it.
 3. **Tests come with the change**: a unit test for a rule, an end-to-end
    test in `crates/silver-client/tests/` for behaviour between clients
    and the relay, a pseudo-terminal test for what the screen shows.
@@ -157,10 +161,11 @@ a shape:
 * **Each is one kind of thing**, and its first paragraph says which. A
   *front door* (the README) is for deciding and starting: short
   sections, a table where there is a choice, a command block where
-  there is a step. A *reference* (`PROTOCOL.md`, the command table,
-  `TERMINALS.md`) is for looking one thing up: tables and code blocks,
+  there is a step, and a link out for everything longer. A *reference*
+  (`PROTOCOL.md`, `COMMANDS.md`, `TERMINALS.md`) is for looking one thing up: tables and code blocks,
   one item per row, prose only to state a rule. A *guide*
-  (`OPERATING.md`, `UPGRADING.md`, the FAQ, this file) is for doing one
+  (`INSTALL.md`, `GUIDE.md`, `NETWORK.md`, `OPERATING.md`,
+  `UPGRADING.md`, the FAQ, this file) is for doing one
   task in order: numbered steps, one task per section. A *promise*
   (`THREAT_MODEL.md`, `SECURITY.md`, the assessment) is for checking:
   claims as lists, short, each with what backs it, and the version it
@@ -171,8 +176,8 @@ a shape:
   keeps its words: it is appended to, its markup may be repaired so
   that it renders as written, and a summary may stand in front of it,
   but an entry is not rewritten for style.
-* **One home per fact.** The README describes, the operator's guide
-  operates, the protocol specifies, the threat model promises, the
+* **One home per fact.** The README introduces, the guide and the
+  command reference describe, the operator's guide operates, the protocol specifies, the threat model promises, the
   design notes argue, the changelog records. A fact wanted in two
   places is stated in one and linked from the other.
 * **History goes to the changelog.** A document describes the program
@@ -192,6 +197,9 @@ a shape:
   list starts at the column its parent's text starts at.
   `tests/docs/check_render.py` renders every document the way GitHub
   does and fails on what a reader would see wrong.
+* The README's screenshot is the real client, drawn by
+  `tests/tui/screenshot.py` into `docs/images/screenshot.svg`; run it
+  again when what the screen shows changes.
 
 ## Releasing
 

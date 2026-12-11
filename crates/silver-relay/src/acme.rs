@@ -329,7 +329,7 @@ async fn account(config: &AcmeConfig) -> anyhow::Result<Account> {
         .collect();
     let contact: Vec<&str> = contact.iter().map(String::as_str).collect();
     // Using an ACME certificate authority means agreeing to its terms; the
-    // operator did so by pointing the relay at it (the README says so).
+    // operator did so by pointing the relay at it (docs/OPERATING.md says so).
     let (account, credentials) = builder
         .create(
             &NewAccount {
