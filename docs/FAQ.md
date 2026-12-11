@@ -198,8 +198,8 @@ Your own history lives in your data directory, not on the relay.
 down) and from then on writes a backup into that folder on its own,
 daily or weekly, keeping the newest three. A backup holds your
 identity, contacts, block list, settings and the list of your groups
-(not their messages: after a restore you ask a group's admin to add you
-again, and the restore says whom). The first start offers "Restore from
+(not their messages: after a restore you ask a group's admin to remove
+you and add you again, and the restore says whom). The first start offers "Restore from
 a backup", which asks for the words. `silver --export-backup <file>`
 writes one by hand, under a passphrase or `--recovery-words`, with
 `--with-history` the history with each contact as well; `silver

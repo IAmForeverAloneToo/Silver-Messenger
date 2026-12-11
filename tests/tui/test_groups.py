@@ -35,6 +35,16 @@ def main():
     assert b.wait("· alice added you"), "bob's pane says who added him"
     assert b.has("2 members"), "bob's title"
 
+    # Adding him again (what a restore asks of an admin) says how: his
+    # old place has to go first.
+    a.type("/group add bob\r")
+    assert a.wait("bob is a member already; see System"), "a second add is refused"
+    a.type("/go system\r")
+    assert wait_flat(a, "bob is in team already"), "and explained"
+    assert wait_flat(a, "/group remove bob, then /group add bob"), "with the way back in"
+    a.type("/go team\r")
+    assert a.wait("you are an admin"), "back to the group pane"
+
     # A message to everyone shows the writer's name at the other end, and
     # is marked once the relay has taken every copy.
     a.type("hello everyone\r")

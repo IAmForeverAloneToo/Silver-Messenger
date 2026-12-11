@@ -177,6 +177,24 @@ Tor.
 - Connecting through Tor or a SOCKS proxy waits up to 30 seconds, and
   to an onion relay up to 60, rather than 10.
 
+### Fixed
+
+- A contact removed or blocked and then added again had the first
+  messages of the return dropped by the other side as replays, as many
+  as had been sent to them before, with nothing said to either person:
+  the numbering started again under the installation's one epoch, and
+  their client remembered how far it had got. Each contact added from
+  now on is numbered under an epoch of its own, so a return is a fresh
+  start to them; contacts added before keep the installation's until
+  they are next added. Older clients take the new numbering as they
+  take a reinstall's.
+- After a restore, an admin asked to add someone back got only a
+  passing "is a member already": the group still holds the old
+  installation's place. `/group add` now says in System to remove them
+  and add them again, and the restore's list of groups says the same
+  instead of pointing at the invite link, which does nothing for an
+  identity still in the group.
+
 ## 1.1.0 - 2026-12-10
 
 Group messages go into one mailbox per group on the relay, read by the

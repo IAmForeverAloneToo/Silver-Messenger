@@ -81,7 +81,11 @@ newer backup restores what it knows of it.
 member's leaf key is replaced every seven days, so the leaf key in a
 backup is usually stale, and a rejoin signed with it is refused. A
 restore lists each group with the admins to ask instead, naming them by
-the alias the restored contacts give them.
+the alias the restored contacts give them. The group still holds the old
+installation's leaf for that identity, so the admin removes it and then
+adds the identity again (`/group remove`, `/group add`); a plain
+`/group add` says so, and an invite link does nothing for an identity
+that is still a member.
 
 **Restore at first start.** The first-start screen offers "Restore from
 a backup" beside making a new identity and linking. It opens the file

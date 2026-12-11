@@ -554,7 +554,10 @@ pub fn import_backup(store: &Store, payload: BackupPayload, force: bool) -> anyh
         .contacts
         .into_iter()
         .map(|mut c| {
+            // Numbering starts again under the installation's fresh
+            // epoch, as every contact's did before they had their own.
             c.sent_seq = 0;
+            c.send_epoch = None;
             c
         })
         .collect();
@@ -656,6 +659,10 @@ mod tests {
         let contacts = target.load_contacts().unwrap();
         assert_eq!(contacts[0].alias.as_deref(), Some("peer"));
         assert_eq!(contacts[0].sent_seq, 0);
+        assert_eq!(
+            contacts[0].send_epoch, None,
+            "numbering starts again under the installation's fresh epoch"
+        );
         // The device list is back, so the restored primary publishes it
         // again; nothing says this is a linked device.
         assert_eq!(target.load_devices().unwrap(), devices);

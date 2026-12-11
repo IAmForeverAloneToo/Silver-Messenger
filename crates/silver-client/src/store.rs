@@ -416,6 +416,17 @@ pub struct Contact {
     /// Sequence number of the last message we sent them.
     #[serde(default)]
     pub sent_seq: u64,
+    /// The epoch this device numbers its messages to them under, drawn
+    /// when the contact is added. `sent_seq` starts again at nothing
+    /// whenever the contact does -- removed or blocked, then added again
+    /// -- while their client still remembers how far the old numbering
+    /// got; under the installation's one epoch the first messages after
+    /// such a return were taken for replays and dropped without a word.
+    /// A fresh epoch per contact makes the return a fresh start to them.
+    /// `None` for contacts from before 1.2.0, and after a restore: those
+    /// use the installation's epoch ([`Config::send_epoch`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_epoch: Option<u64>,
     /// What has been accepted from them: the highest sequence, which
     /// messages below it have arrived, and where their previous numbering
     /// ended ([`crate::sequence`]).
@@ -502,6 +513,17 @@ pub enum VerifiedHow {
     Other,
 }
 
+/// A random epoch to number messages under; never 0, which a sequence
+/// reads as "not numbered".
+fn fresh_epoch() -> u64 {
+    loop {
+        let candidate: u64 = rand::random();
+        if candidate != 0 {
+            break candidate;
+        }
+    }
+}
+
 impl Contact {
     pub fn new(user_id: UserId) -> Self {
         Self {
@@ -509,6 +531,7 @@ impl Contact {
             alias: None,
             bundle: None,
             sent_seq: 0,
+            send_epoch: Some(fresh_epoch()),
             received: None,
             verified: false,
             pinned_by: None,
@@ -630,11 +653,13 @@ impl Contact {
         self.caps.iter().any(|c| c == capability)
     }
 
-    /// Allocate the sequence for the next message to this contact.
-    pub fn next_sequence(&mut self, epoch: u64) -> Sequence {
+    /// Allocate the sequence for the next message to this contact:
+    /// under the contact's own epoch, or `installation`'s for a contact
+    /// that has none.
+    pub fn next_sequence(&mut self, installation: u64) -> Sequence {
         self.sent_seq += 1;
         Sequence {
-            epoch,
+            epoch: self.send_epoch.unwrap_or(installation),
             seq: self.sent_seq,
         }
     }
@@ -3071,12 +3096,7 @@ impl Store {
         if let Some(epoch) = config.send_epoch {
             return Ok(epoch);
         }
-        let epoch = loop {
-            let candidate: u64 = rand::random();
-            if candidate != 0 {
-                break candidate;
-            }
-        };
+        let epoch = fresh_epoch();
         config.send_epoch = Some(epoch);
         self.save_config(config)?;
         Ok(epoch)
@@ -4007,6 +4027,62 @@ mod tests {
     fn temp_store() -> (Store, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         (Store::open(dir.path()).unwrap(), dir)
+    }
+
+    /// A contact removed or blocked and then added again numbers from 1
+    /// once more. Under one epoch for the whole installation, the other
+    /// side still held where the old numbering had got to and dropped
+    /// the first messages of the return as replays, without a word to
+    /// either person; a contact gets an epoch of its own now, so the
+    /// return reads as a fresh start.
+    #[test]
+    fn a_contact_added_again_numbers_under_a_fresh_epoch() {
+        use crate::sequence::{SequenceCheck, check, note};
+        let peer = Identity::generate().user_id();
+        let installation = 77;
+        let mut first = Contact::new(peer);
+        let mut seen = None;
+        for _ in 0..4 {
+            let sequence = first.next_sequence(installation);
+            assert!(check(seen, sequence).accepted());
+            note(&mut seen, sequence);
+        }
+        let mut again = Contact::new(peer);
+        assert_ne!(again.send_epoch, first.send_epoch);
+        let sequence = again.next_sequence(installation);
+        assert_eq!(sequence.seq, 1);
+        assert_eq!(check(seen, sequence), SequenceCheck::NewEpoch);
+        // What one under the installation's epoch got: a replay.
+        let mut old_way = Contact::new(peer);
+        old_way.send_epoch = None;
+        let mut seen_old_way = None;
+        for _ in 0..4 {
+            note(&mut seen_old_way, old_way.next_sequence(installation));
+        }
+        old_way.sent_seq = 0;
+        let sequence = old_way.next_sequence(installation);
+        assert_eq!(
+            sequence.epoch, installation,
+            "no epoch of its own: the installation's"
+        );
+        assert_eq!(check(seen_old_way, sequence), SequenceCheck::Replay);
+    }
+
+    /// Contacts written before the field existed read without it, and
+    /// number under the installation's epoch as they always did.
+    #[test]
+    fn a_contact_from_before_its_own_epoch_keeps_the_installations() {
+        let peer = Identity::generate().user_id();
+        let json = format!(r#"{{"user_id":"{peer}","sent_seq":3}}"#);
+        let mut contact: Contact = serde_json::from_str(&json).unwrap();
+        assert_eq!(contact.send_epoch, None);
+        let sequence = contact.next_sequence(9);
+        assert_eq!((sequence.epoch, sequence.seq), (9, 4));
+        let written = serde_json::to_string(&contact).unwrap();
+        assert!(
+            !written.contains("send_epoch"),
+            "nothing new written for it"
+        );
     }
 
     #[test]

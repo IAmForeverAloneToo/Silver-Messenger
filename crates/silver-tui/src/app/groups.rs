@@ -407,6 +407,20 @@ impl App {
         }
         match self.groups.stage_add(&group, &verified) {
             Ok(staged) => self.run_staged(staged, Purpose::Add(vec![user])),
+            Err(GroupError::AlreadyAMember(_)) => {
+                // The usual way here: they restored a backup or set this
+                // computer up again, and ask to be added back. Their old
+                // place in the group is still there and no longer reaches
+                // them; only taking it away lets the new one in.
+                let group_name = self.group_name(&group);
+                self.system(
+                    Level::Info,
+                    format!(
+                        "{name} is in {group_name} already. If they restored a backup or set their computer up again, that place no longer reaches them: /group remove {name}, then /group add {name}, brings them back in."
+                    ),
+                );
+                self.toast(format!("{name} is a member already; see System."));
+            }
             Err(e) => self.toast(format!("Could not add {name}: {e}")),
         }
     }

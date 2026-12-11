@@ -1115,7 +1115,7 @@ pub(crate) fn restore_notes(
     ];
     if !groups.is_empty() {
         lines.push(format!(
-            "You were in {} group(s). Groups cannot come back from a backup, because their keys move on: ask an admin of each to add you again, or use its invite link.",
+            "You were in {} group(s). Groups cannot come back from a backup, because their keys move on, and each still holds your old place: ask an admin of each to remove you and add you again (/group remove, then /group add). Its invite link does not let you back in while that place is there.",
             groups.len()
         ));
         for group in groups {
