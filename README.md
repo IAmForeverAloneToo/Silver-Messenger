@@ -264,7 +264,7 @@ message dressed up to look like a saved file elsewhere opens nothing.
 | `/verify ok` / `/verify no`     | Mark the selected contact as verified, or clear the mark     |
 | `/refresh`                      | Fetch the selected contact's key again and report any change |
 | `/session`                      | Show how messages with the selected contact are protected    |
-| `/send <path>`                  | Send a file to the selected contact or group (also `/file`, `/attach`) |
+| `/send [--original] <path>`     | Send a file (also `/file`, `/attach`); a JPEG or PNG loses its location and camera details unless `--original` |
 | `/get [all]`                    | Fetch the newest file waiting in this chat, or `all` of them (double-click its line also fetches) |
 | `/files auto\|ask`              | Fetch this contact's files as they arrive, or wait for `/get` (the default) |
 | `/open`                         | Open the last file received in this chat (or double-click its line) |
@@ -279,6 +279,7 @@ message dressed up to look like a saved file elsewhere opens nothing.
 | `/receipts on\|off`             | Tell contacts when you have read their messages (default on) |
 | `/notify all\|terminal\|desktop\|bell\|off` | Bell and a desktop notification (`all` picks the path; `terminal` or `desktop` forces one), bell only, or nothing |
 | `/mute [30m\|8h\|2d\|1w\|off]` | Stop the open chat or group notifying, for good or a while (an `@` mention still does); `/mute off` or `/unmute` undoes it |
+| `/previews auto\|blocks\|kitty\|sixel\|text\|off` | How received files show: pictures drawn as the terminal can (`auto` picks), only what each file is (`text`), or nothing |
 | `/marks ascii\|unicode\|auto`   | Draw the marks in ASCII if your terminal shows boxes for them |
 | `/theme dark\|light\|mono\|contrast` | Colours for a dark or a light background, none at all, or bright bold text on black for high contrast |
 | `/go <name>`                    | Open the chat whose name (or id) starts with `name`; `system` and `requests` name those |
@@ -431,6 +432,12 @@ Received files go to `downloads/` inside it; they are ordinary files,
 not encrypted at rest, so other programs can open them, unless `/files
 encrypt on` keeps them encrypted too, in which case `/open` decrypts a
 private copy for the program that opens the file.
+
+A fetched file from a contact shows in the chat as what it really is
+(`PNG picture, 1200 × 800`, `text, 3 lines`), with a warning when its
+name says something else, and a picture is drawn in the chat itself.
+Nothing is shown for a request, and `/previews off` turns it off. How
+each terminal draws pictures is in [docs/TERMINALS.md](docs/TERMINALS.md).
 
 The client keeps its keys out of core dumps, and out of reach of another
 program running under your account as far as the platform allows: on

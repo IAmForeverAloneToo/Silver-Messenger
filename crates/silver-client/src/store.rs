@@ -247,6 +247,10 @@ pub struct Config {
     /// box drawing, no alternate screen.
     #[serde(default)]
     pub reader: bool,
+    /// How received files are previewed in the chat (`/previews`): `auto`,
+    /// `blocks`, `kitty`, `sixel`, `text` or `off`.
+    #[serde(default = "default_previews")]
+    pub previews: String,
     /// Chats whose messages do not notify, by `c:<user id>` or
     /// `g:<group id>`, each until a time in milliseconds or for good
     /// (`/mute`). A mention still notifies.
@@ -333,6 +337,10 @@ fn default_theme() -> String {
     "dark".to_owned()
 }
 
+fn default_previews() -> String {
+    "auto".to_owned()
+}
+
 fn default_sidebar_width() -> u16 {
     26
 }
@@ -361,6 +369,7 @@ impl Default for Config {
             lock_after_minutes: 0,
             encrypted_downloads: false,
             reader: false,
+            previews: default_previews(),
             muted: BTreeMap::new(),
         }
     }

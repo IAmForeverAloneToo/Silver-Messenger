@@ -241,8 +241,8 @@ pub const COMMANDS: &[CommandInfo] = &[
     CommandInfo {
         name: "send",
         aliases: &["file", "attach"],
-        args: "<path>",
-        help: "send a file (up to 16 MiB) to the selected contact; received files land in <data-dir>/downloads",
+        args: "[--original] <path>",
+        help: "send a file (up to 16 MiB) to the selected contact; a JPEG or PNG goes without its location and camera details unless --original; received files land in <data-dir>/downloads",
         arg: Arg::Path,
     },
     cmd(
@@ -286,6 +286,12 @@ pub const COMMANDS: &[CommandInfo] = &[
         &[],
         "auto|ask|encrypt on|off|decrypt",
         "fetch this contact's files as they arrive, or wait for /get (the default); encrypt on keeps received files as ciphertext (/open reads them), decrypt writes a plain copy of the last one",
+    ),
+    cmd(
+        "previews",
+        &[],
+        "[auto|blocks|kitty|sixel|text|off]",
+        "how saved files show in the chat: what each is, a text file's first lines, a small picture of an image (auto picks what this terminal can draw); no argument shows the setting",
     ),
     cmd(
         "open",
@@ -417,6 +423,17 @@ pub fn edit_distance(a: &str, b: &str) -> usize {
         prev = cur;
     }
     prev[b.len()]
+}
+
+/// `/send --original <path>`: whether the file goes as it is, with a
+/// picture's location and camera details kept, and the rest of the
+/// arguments. A path that really starts with `--original` can be given
+/// as `./--original…`.
+pub fn split_original<'a, 'b>(args: &'a [&'b str]) -> (bool, &'a [&'b str]) {
+    match args.split_first() {
+        Some((first, rest)) if *first == "--original" => (true, rest),
+        _ => (false, args),
+    }
 }
 
 /// `~/x` as the user's home directory plus `x`.

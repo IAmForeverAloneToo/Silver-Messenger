@@ -138,6 +138,34 @@ impl TryFrom<Content> for FileInfo {
 /// (the description carries the real size), so the relay learns the size
 /// to the nearest 64 KiB only; only for recipients that cut files to size.
 pub fn prepare(path: &Path, pad: bool) -> anyhow::Result<(FileInfo, Vec<Vec<u8>>)> {
+    let (name, bytes) = read_for_sending(path)?;
+    prepare_bytes(name, bytes, pad)
+}
+
+/// [`prepare`], with what a JPEG or PNG says about where and how it was
+/// made (EXIF with its GPS position, XMP, comments) taken out first when
+/// `strip` is set ([`crate::preview::strip_metadata`]). The hash and the
+/// size are of what is sent. The flag returned says whether anything was
+/// taken out.
+pub fn prepare_stripped(
+    path: &Path,
+    pad: bool,
+    strip: bool,
+) -> anyhow::Result<(FileInfo, Vec<Vec<u8>>, bool)> {
+    let (name, bytes) = read_for_sending(path)?;
+    let (bytes, stripped) = match strip
+        .then(|| crate::preview::strip_metadata(&bytes))
+        .flatten()
+    {
+        Some(clean) => (clean, true),
+        None => (bytes, false),
+    };
+    let (info, chunks) = prepare_bytes(name, bytes, pad)?;
+    Ok((info, chunks, stripped))
+}
+
+/// The bytes of a file about to be sent, and the name it goes under.
+fn read_for_sending(path: &Path) -> anyhow::Result<(String, Vec<u8>)> {
     let metadata =
         std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
     if !metadata.is_file() {
@@ -156,7 +184,7 @@ pub fn prepare(path: &Path, pad: bool) -> anyhow::Result<(FileInfo, Vec<Vec<u8>>
         .file_name()
         .map(|n| sanitize_name(&n.to_string_lossy()))
         .unwrap_or_else(|| "file".to_owned());
-    prepare_bytes(name, bytes, pad)
+    Ok((name, bytes))
 }
 
 /// [`prepare`] for bytes already in memory, described under `name`.

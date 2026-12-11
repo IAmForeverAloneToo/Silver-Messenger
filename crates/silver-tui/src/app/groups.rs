@@ -1398,8 +1398,9 @@ impl App {
 
     /// `/send <path>` in a group pane.
     pub(super) fn send_group_file(&mut self, group: GroupId, args: &[&str]) {
+        let (original, args) = commands::split_original(args);
         if args.is_empty() {
-            self.toast("Usage: /send <path to file>");
+            self.toast("Usage: /send [--original] <path to file>");
             return;
         }
         if !self.client.relay_supports(feature::BLOBS) {
@@ -1424,7 +1425,7 @@ impl App {
                 &tx,
                 prx,
                 &format!("Sending {}", path.display()),
-                client.upload_file(&path, true, Some(ptx)),
+                client.upload_file_stripped(&path, true, !original, Some(ptx)),
             )
             .await
             .map_err(|e| e.to_string());
@@ -1432,9 +1433,16 @@ impl App {
         });
     }
 
-    pub(super) fn on_group_uploaded(&mut self, group: GroupId, result: Result<FileInfo, String>) {
+    pub(super) fn on_group_uploaded(
+        &mut self,
+        group: GroupId,
+        result: Result<(FileInfo, bool), String>,
+    ) {
         match result {
-            Ok(info) => {
+            Ok((info, stripped)) => {
+                if stripped {
+                    self.toast(super::sent_note(&info, stripped));
+                }
                 let shown = format!("[file] {}", info.label());
                 self.send_group_content(group, info.into_content(), shown);
             }

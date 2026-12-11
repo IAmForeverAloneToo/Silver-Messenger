@@ -50,6 +50,39 @@ The releases, newest first; each version links to its entry.
 | [0.2.0](#020---2026-09-04) | 2026-09-04 | Phase 2: the trust model completed |
 | [0.1.0](#010---2026-09-04) | 2026-09-04 | First tagged release |
 
+## Unreleased
+
+Received files show what they are, and pictures are drawn in the chat;
+a JPEG or PNG is sent without its location and camera details.
+
+**Upgrading.** Nothing changes on the wire or in the data directory
+except one setting, `previews`, which an older client ignores. A file
+sent by this client is a plain file to any other client; only its
+metadata is gone.
+
+### Added
+
+- File previews (`docs/design/previews.md`): a fetched file from a
+  contact shows its real kind from its first bytes, the size of a
+  picture and the first lines of a text file, with a warning when its
+  name says otherwise (a program named `.jpg`). PNG, JPEG, GIF and WebP
+  pictures are drawn in the chat in coloured half blocks, through the
+  kitty graphics protocol in kitty, WezTerm and Ghostty, or as sixels in
+  foot and mlterm. `/previews auto|blocks|kitty|sixel|text|off` chooses,
+  and is remembered. Requests never get one.
+
+### Security
+
+- Pictures are decoded by pure-Rust decoders after their declared size
+  is checked (8192 pixels a side, 64 MiB decoded), in the background, a
+  panic in a decoder caught; a snippet keeps no control characters, and
+  nothing from a file reaches the terminal except pixels the client
+  encoded itself.
+- `/send` strips EXIF (location, camera, time), XMP, comments and data
+  after the end from a JPEG, and text chunks and `eXIf` from a PNG,
+  keeping only the orientation; `/send --original` sends the file as it
+  is. Other kinds are sent unchanged.
+
 ## 1.1.0 - 2026-12-10
 
 Group messages go into one mailbox per group on the relay, read by the

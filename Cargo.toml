@@ -113,6 +113,15 @@ qrcode = { version = "0.15", default-features = false }
 # database comes from the system, and is bundled on Windows, which has
 # none in the form jiff reads.
 jiff = "1"
+# Previews of received pictures (docs/design/previews.md): the decoders
+# themselves, pure Rust and without the `image` crate around them, so only
+# the four formats a preview draws are in the tree. Each is driven with
+# its own limits on size and memory before a pixel is allocated.
+png = "0.18"
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+zune-core = { version = "0.5", default-features = false, features = ["std"] }
+gif = { version = "0.14", default-features = false, features = ["std"] }
+image-webp = "0.2"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 open = "5"
 # The session bus on Linux: the key store's Secret Service client

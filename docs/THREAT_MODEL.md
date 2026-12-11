@@ -423,6 +423,16 @@ Can:
   Protected View and Office's macro blocking apply to it; a copy that
   could not be marked is not handed over silently. What is inside the
   file is for you and your other software to judge.
+- Have a saved file of theirs read by this client for its preview
+  (`docs/design/previews.md`): its first bytes for its kind, a text
+  file's first lines, and a PNG, JPEG, GIF or WebP decoded into a small
+  picture. Only files fetched from a contact or a group are read, never
+  a message request's. The decoders are pure Rust, and a picture's size
+  is read from its header and refused past 8192 pixels a side or 64 MiB
+  before anything is decoded, so a decompression bomb costs its preview
+  and nothing more; a decoder bug that panics does the same. A bug in
+  those decoders is still theirs to find, as in any program that shows
+  pictures.
 - Learn when their messages reached your client and, unless you turn read
   receipts off, roughly when you looked at them, which says when you are
   at the keyboard.
@@ -456,6 +466,16 @@ Cannot:
   as one of this program's own warnings; and a conversation note is one
   because this client wrote it, not because the text starts the way a
   note does.
+- Read where and with what a JPEG or PNG you sent was taken: `/send`
+  takes EXIF (the GPS position with it), XMP, IPTC, comments and text
+  chunks out first, unless you send it with `--original`. Other kinds,
+  HEIC, WebP and video among them, go as they are, with whatever they
+  carry.
+- Reach your terminal through a preview. A picture goes to the terminal
+  as half-block cells, or as kitty or sixel sequences this client builds
+  from the decoded pixels, never as the file's own bytes; a text file's
+  lines are cleaned like a message. A name that hides a program
+  (`holiday.jpg` that is a Linux program) is called out under its line.
 - Pick the file that `/open` or `/files decrypt` acts on: where a received
   file went is what the download recorded, and only `downloads/` is
   reachable either way, so a message whose text is dressed up as a saved

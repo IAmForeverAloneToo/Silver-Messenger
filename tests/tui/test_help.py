@@ -22,13 +22,13 @@ def main():
     assert a.has("/add <id or link>") and a.has("more (PgDn)"), "help content"
     # The table's length changes as commands come and go; what must hold is
     # that PgDn brings the rest into view, page by page, down to the keys.
-    assert not a.has("/send <path>"), "the first page ends before /send"
+    assert not a.has("/send [--original] <path>"), "the first page ends before /send"
     pages = 0
-    while not a.has("/send <path>") and pages < 8:
+    while not a.has("/send [--original] <path>") and pages < 8:
         a.key(PGDN)
         pages += 1
-    assert a.has("/send <path>") and pages >= 1, "PgDn scrolls"
-    while not a.has("Ctrl-Q quits") and pages < 20:
+    assert a.has("/send [--original] <path>") and pages >= 1, "PgDn scrolls"
+    while not a.has("Ctrl-Q quits") and pages < 30:
         a.key(PGDN)
         pages += 1
     assert a.has("Ctrl-Q quits") and a.has("Keys"), "end of help"
@@ -66,7 +66,7 @@ def main():
     a.type("/send")
     time.sleep(0.3)
     Term.pump_all()
-    assert "/send <path>: send a file" in a.status(), a.status()
+    assert "/send [--original] <path>: send a file" in a.status(), a.status()
     a.key(ESC)
     a.type("/sned\r")
     assert a.wait("Did you mean /send?"), "typo suggestion"

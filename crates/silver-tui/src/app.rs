@@ -33,7 +33,7 @@ use crate::commands;
 use crate::glyphs::{Glyphs, Marks};
 use crate::notify::{Notifier, NotifyMode};
 use crate::theme::{Theme, ThemeName};
-use crate::{qr, ui};
+use crate::{preview, qr, ui};
 
 const TOAST_TTL: Duration = Duration::from_secs(6);
 /// How long a toast stands before typing may clear it.
@@ -212,6 +212,19 @@ const ENCRYPTED_MARK: &str = " (encrypted)";
 /// `downloads/`; emptied at start and at exit.
 const OPEN_DIR: &str = ".open";
 
+/// What the toast says once a file is sent: its name and size, and that
+/// a picture went without its location and camera details.
+pub(crate) fn sent_note(info: &FileInfo, stripped: bool) -> String {
+    if stripped {
+        format!(
+            "Sent {}, without its location and camera details (/send --original keeps them).",
+            info.label()
+        )
+    } else {
+        format!("Sent {}", info.label())
+    }
+}
+
 /// The saved location a file line names, if it does: `[file] name (size)
 /// → /path` (or `->` in ASCII), `(encrypted)` after the path or not.
 fn saved_file_path(text: &str) -> Option<PathBuf> {
@@ -332,6 +345,8 @@ pub struct View {
     pub sidebar_rows: Vec<Option<usize>>,
     pub input: Rect,
     pub status: Rect,
+    /// The pictures drawn by escape sequence, where they go on screen.
+    pub placements: Vec<preview::Placement>,
 }
 
 impl Default for View {
@@ -345,6 +360,7 @@ impl Default for View {
             sidebar_rows: Vec::new(),
             input: Rect::default(),
             status: Rect::default(),
+            placements: Vec::new(),
         }
     }
 }
@@ -507,10 +523,19 @@ enum Internal {
     },
     /// A transfer moved on; shown as a toast.
     Progress { text: String },
+    /// The preview of a saved file is made (`preview::prepare`).
+    PreviewReady {
+        path: PathBuf,
+        details: Option<silver_client::preview::Details>,
+        picture: Option<silver_client::preview::Picture>,
+        note: Option<String>,
+    },
     /// A file is on the relay (or could not be put there).
     Uploaded {
         peer: UserId,
-        result: Result<FileInfo, String>,
+        /// The description, and whether a picture's details were taken
+        /// out before sending.
+        result: Result<(FileInfo, bool), String>,
     },
     /// A received file was fetched and saved (or not).
     Downloaded {
@@ -567,7 +592,7 @@ enum Internal {
     },
     GroupUploaded {
         group: silver_protocol::group::GroupId,
-        result: Result<FileInfo, String>,
+        result: Result<(FileInfo, bool), String>,
     },
     GroupDownloaded {
         group: silver_protocol::group::GroupId,
@@ -728,6 +753,14 @@ pub struct App {
     downloads_quota: Option<u64>,
     /// Received files are written under the data key (`/files encrypt`).
     encrypted_downloads: bool,
+    /// Previews of saved files (`/previews`): what was asked for, what
+    /// this terminal is drawn with, the previews made, and the pictures
+    /// the terminal holds.
+    preview_setting: preview::Setting,
+    pub preview_mode: preview::Mode,
+    preview_terminal: preview::Terminal,
+    pub previews: preview::Previews,
+    graphics: preview::Graphics,
     /// The left button is down on the divider.
     resizing: bool,
     /// The left button is down on the scrollbar.
@@ -961,6 +994,15 @@ impl App {
                 .collect();
             group_threads.insert(*id, lines);
         }
+        let preview_setting =
+            preview::Setting::parse(&config.previews).unwrap_or(preview::Setting::Auto);
+        let preview_terminal = preview::Terminal::from_env();
+        let preview_mode = preview::mode_for(
+            preview_setting,
+            &preview_terminal,
+            glyphs.ascii,
+            theme.name == ThemeName::Mono,
+        );
         let (internal_tx, internal_rx) = mpsc::channel(64);
         let mut app = Self {
             store,
@@ -1021,6 +1063,11 @@ impl App {
             sidebar_width: config.sidebar_width.clamp(12, 60),
             downloads_quota: config.downloads_quota(),
             encrypted_downloads: config.encrypted_downloads,
+            preview_setting,
+            preview_mode,
+            preview_terminal,
+            previews: preview::Previews::default(),
+            graphics: preview::Graphics::default(),
             resizing: false,
             dragging_scrollbar: false,
             help_open: false,
@@ -1169,6 +1216,8 @@ impl App {
             match &mut surface {
                 Surface::Screen(terminal) => {
                     terminal.draw(|frame| ui::draw(frame, &mut self))?;
+                    self.draw_graphics(terminal)?;
+                    self.make_wanted_previews();
                 }
                 Surface::Reader(reader) => reader.flush(&mut self)?,
             }
@@ -1211,6 +1260,7 @@ impl App {
                     self.tick_leave();
                     self.sweep_if_due();
                     self.prune_late();
+                    self.prune_previews();
                     if let Some(after) = self.lock_after
                         && self.can_lock() && self.last_activity.elapsed() >= after {
                             self.lock_requested = true;
@@ -1233,6 +1283,9 @@ impl App {
             }
         };
         self.remove_open_copies();
+        if let Surface::Screen(_) = &surface {
+            let _ = self.graphics.clear(&mut std::io::stdout());
+        }
         if let Surface::Reader(reader) = &mut surface {
             reader.finish(&mut self, matches!(exit, Exit::Quit))?;
         }
@@ -3105,6 +3158,7 @@ impl App {
             "react" => self.cmd_react(&rest),
             "get" | "fetch" => self.cmd_get(&rest),
             "files" => self.cmd_files(&rest),
+            "previews" => self.cmd_previews(&rest),
             "open" => self.cmd_open(),
             "relay" => self.cmd_relay(&rest),
             "revoke" => self.cmd_revoke(&rest),
@@ -3566,6 +3620,7 @@ impl App {
             },
         };
         self.theme = Theme::named(name);
+        self.refresh_preview_mode();
         let mut config = self.store.load_config().unwrap_or_default();
         config.theme = name.as_str().to_owned();
         if let Err(e) = self.store.save_config(&config) {
@@ -3596,6 +3651,7 @@ impl App {
             },
         };
         self.glyphs = Glyphs::for_marks(marks);
+        self.refresh_preview_mode();
         let mut config = self.store.load_config().unwrap_or_default();
         config.marks = marks.as_str().to_owned();
         if let Err(e) = self.store.save_config(&config) {
@@ -4553,9 +4609,15 @@ impl App {
                 }
             },
             Internal::Progress { text } => self.toast(text),
+            Internal::PreviewReady {
+                path,
+                details,
+                picture,
+                note,
+            } => self.previews.ready(path, details, picture, note),
             Internal::Uploaded { peer, result } => match result {
-                Ok(info) => {
-                    self.toast(format!("Sent {}", info.label()));
+                Ok((info, stripped)) => {
+                    self.toast(sent_note(&info, stripped));
                     self.send_content_to(peer, info.into_content());
                 }
                 Err(e) => {
@@ -5687,6 +5749,138 @@ impl App {
         }
     }
 
+    /// Make the previews the last frame asked for, a few at a time, each
+    /// on a blocking thread. A file is read only from the downloads
+    /// directory, and one kept under the data key is decrypted in memory.
+    fn make_wanted_previews(&mut self) {
+        if self.preview_mode == preview::Mode::Off {
+            return;
+        }
+        let side = match self.preview_mode {
+            preview::Mode::Kitty | preview::Mode::Sixel => preview::KEPT_SIDE,
+            _ => preview::KEPT_SIDE_BLOCKS,
+        };
+        for path in self.previews.take_wanted() {
+            let Ok(real) = self.received_file(&path) else {
+                self.previews.ready(path, None, None, None);
+                continue;
+            };
+            let cipher = self.store.cipher();
+            let tx = self.internal_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let (details, picture, note) = preview::prepare(&real, side, |name, bytes| {
+                    if silver_client::FileCipher::is_encrypted_download(&bytes) {
+                        let cipher = cipher.ok_or_else(|| anyhow::anyhow!("locked"))?;
+                        cipher.decrypt_download(name, &bytes)
+                    } else {
+                        Ok(zeroize::Zeroizing::new(bytes))
+                    }
+                });
+                let _ = tx.blocking_send(Internal::PreviewReady {
+                    path,
+                    details,
+                    picture,
+                    note,
+                });
+            });
+        }
+    }
+
+    /// Previews only of files some line still shows.
+    fn prune_previews(&mut self) {
+        if self.previews.is_empty() {
+            return;
+        }
+        let shown: HashSet<&std::path::Path> = self
+            .threads
+            .values()
+            .chain(self.group_threads.values())
+            .flatten()
+            .filter(|l| !l.deleted)
+            .filter_map(|l| l.file.as_deref())
+            .collect();
+        self.previews.retain(&shown);
+    }
+
+    /// Put the pictures drawn by escape sequence where this frame wants
+    /// them, if that changed; let the terminal drop the ones gone.
+    fn draw_graphics(&mut self, terminal: &mut DefaultTerminal) -> anyhow::Result<()> {
+        let mut out = std::io::stdout();
+        let gone = self.previews.take_evicted();
+        if !gone.is_empty() {
+            self.graphics.forget(self.preview_mode, &gone, &mut out)?;
+        }
+        if !self.preview_mode.is_graphics() {
+            return Ok(());
+        }
+        let placements = self.view.placements.clone();
+        if !self.graphics.changed(&placements) {
+            return Ok(());
+        }
+        if self.preview_mode == preview::Mode::Sixel {
+            // Sixel pixels stay until something is written over their
+            // cells, and the renderer writes only cells that changed: a
+            // frame drawn whole takes the old pictures down.
+            terminal.clear()?;
+            terminal.draw(|frame| ui::draw(frame, self))?;
+        }
+        self.graphics.draw(
+            self.preview_mode,
+            &self.view.placements.clone(),
+            &self.previews,
+            &mut out,
+        )?;
+        Ok(())
+    }
+
+    /// Work out how previews are drawn again, after `/previews`, `/theme`
+    /// or `/marks`; a change takes down what the terminal holds.
+    fn refresh_preview_mode(&mut self) {
+        let mode = preview::mode_for(
+            self.preview_setting,
+            &self.preview_terminal,
+            self.glyphs.ascii,
+            self.theme.name == ThemeName::Mono,
+        );
+        if mode != self.preview_mode {
+            let _ = self.graphics.clear(&mut std::io::stdout());
+            self.previews.clear();
+            self.preview_mode = mode;
+        }
+    }
+
+    /// `/previews [auto|blocks|kitty|sixel|text|off]`.
+    fn cmd_previews(&mut self, args: &[&str]) {
+        let Some(arg) = args.first() else {
+            self.toast(format!(
+                "Previews: {} ({}). /previews auto|blocks|kitty|sixel|text|off changes it.",
+                self.preview_setting.name(),
+                self.preview_mode.describe()
+            ));
+            return;
+        };
+        let Some(setting) = preview::Setting::parse(arg) else {
+            self.toast("Usage: /previews auto|blocks|kitty|sixel|text|off");
+            return;
+        };
+        self.preview_setting = setting;
+        self.refresh_preview_mode();
+        let mut config = self.store.load_config().unwrap_or_default();
+        config.previews = setting.name().to_owned();
+        if let Err(e) = self.store.save_config(&config) {
+            self.toast(format!("Could not save config: {e}"));
+            return;
+        }
+        let note = match (setting, self.preview_mode) {
+            (
+                preview::Setting::Kitty | preview::Setting::Sixel | preview::Setting::Blocks,
+                preview::Mode::Text,
+            ) => " (without colours or Unicode here, only what a file is)",
+            _ => "",
+        };
+        self.toast(format!("Previews: {}{note}.", self.preview_mode.describe()));
+    }
+
     /// `/open`: the last received file in this chat that was saved.
     fn cmd_open(&mut self) {
         let Some(peer) = self.selected_contact().map(|c| c.user_id) else {
@@ -5847,8 +6041,9 @@ impl App {
             self.toast("Select a contact first.");
             return;
         };
+        let (original, args) = commands::split_original(args);
         if args.is_empty() {
-            self.toast("Usage: /send <path to file>");
+            self.toast("Usage: /send [--original] <path to file>");
             return;
         }
         let contact = &self.contacts[index];
@@ -5887,7 +6082,7 @@ impl App {
                 &tx,
                 prx,
                 &format!("Sending {}", path.display()),
-                client.upload_file(&path, pad, Some(ptx)),
+                client.upload_file_stripped(&path, pad, !original, Some(ptx)),
             )
             .await
             .map_err(|e| e.to_string());

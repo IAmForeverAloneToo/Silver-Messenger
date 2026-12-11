@@ -9,6 +9,7 @@ mod link;
 mod logfile;
 mod notify;
 mod onboarding;
+mod preview;
 mod qr;
 mod reader;
 mod securitykey;

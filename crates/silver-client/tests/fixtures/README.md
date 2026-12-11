@@ -20,3 +20,9 @@ sets are never rewritten.
 authenticator of `silver-key` with the seed and PIN in
 `tests/security_key.rs`, and a recovery passphrase, written with
 `cargo test -p silver-client --test security_key -- --ignored write_fixture`.
+
+`preview/` holds four tiny pictures for the preview tests in
+`src/preview.rs`, written by Pillow rather than by the decoders' own
+encoders: `rotated.jpg` (24 × 12, red left and blue right, EXIF
+orientation 6 and a made-up camera maker), `plain.gif`, `plain.webp`
+(lossless) and `alpha.webp` (one transparent pixel).

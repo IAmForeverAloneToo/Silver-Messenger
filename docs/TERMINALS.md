@@ -21,6 +21,7 @@ optional sequences.
 | Desktop notification | Through the terminal where it raises one itself, and through the operating system where it does not | Bell and the unread count in the window title still work |
 | Window title | OSC 2, pushed at start and restored on exit | Ignored |
 | Colour | 16 colours; `--theme mono` and `NO_COLOR` use bold, dim and reverse video only; `--theme contrast` is bright bold on black | Use mono |
+| Pictures of received files | Half blocks; kitty graphics in kitty, WezTerm and Ghostty; sixel in foot and mlterm; `/previews` chooses | A line saying what the file is, its size and the first lines of text |
 | Reader mode (`--reader`) | Raw mode, bracketed paste and focus events only: no alternate screen, no mouse, no title, no attributes | Any terminal has these |
 
 Three rows in more detail:
@@ -166,6 +167,15 @@ with anything that had to be worked around noted under Quirks.
 - **Focus events** are supported by every terminal listed except the
   Linux console. Without them the client cannot tell that you walked
   away, so a chat left open reports its messages as read.
+- **Pictures.** The client picks how to draw a received picture from
+  the environment: kitty graphics where `TERM` or `TERM_PROGRAM` names
+  kitty, WezTerm or Ghostty, sixel under foot and mlterm, coloured half
+  blocks elsewhere. Inside tmux or screen it uses half blocks, since
+  neither passes graphics through by default. With no colour (`mono`,
+  `NO_COLOR`, `TERM=linux`) it shows only the line about the file.
+  Windows Terminal 1.22 and later draws sixels after `/previews sixel`;
+  the classic console stays with half blocks or text. `/previews off`
+  turns pictures and snippets off.
 - **Fonts.** The marks are `U+2713`, `U+2717`, `U+22EF` and the dots
   `U+25CF`, `U+25CC`, `U+25CB`. Consolas and Lucida Console lack the
   first three, which is what the classic console shows as boxes; Cascadia

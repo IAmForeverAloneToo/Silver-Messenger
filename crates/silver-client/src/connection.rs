@@ -2354,16 +2354,33 @@ impl Client {
         pad: bool,
         progress: Option<mpsc::Sender<Progress>>,
     ) -> Result<FileInfo, ClientError> {
+        self.upload_file_stripped(path, pad, false, progress)
+            .await
+            .map(|(info, _)| info)
+    }
+
+    /// [`Client::upload_file`], with a JPEG's or PNG's location, camera
+    /// and comment data taken out first when `strip` is set
+    /// ([`files::prepare_stripped`]). The flag returned says whether
+    /// anything was taken out.
+    pub async fn upload_file_stripped(
+        &self,
+        path: &Path,
+        pad: bool,
+        strip: bool,
+        progress: Option<mpsc::Sender<Progress>>,
+    ) -> Result<(FileInfo, bool), ClientError> {
         if !self.relay_supports(feature::BLOBS) {
             return Err(ClientError::Blob(
                 "the relay does not store files (it needs Silver Messenger 0.4.0 or later)".into(),
             ));
         }
         let path = path.to_path_buf();
-        let (info, chunks) = tokio::task::spawn_blocking(move || files::prepare(&path, pad))
-            .await
-            .map_err(|e| ClientError::File(e.to_string()))?
-            .map_err(|e| ClientError::File(e.to_string()))?;
+        let (info, chunks, stripped) =
+            tokio::task::spawn_blocking(move || files::prepare_stripped(&path, pad, strip))
+                .await
+                .map_err(|e| ClientError::File(e.to_string()))?
+                .map_err(|e| ClientError::File(e.to_string()))?;
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::Upload {
@@ -2378,7 +2395,7 @@ impl Client {
             .await
             .map_err(|_| ClientError::Timeout)?
             .map_err(|_| ClientError::NotConnected)??;
-        Ok(info)
+        Ok((info, stripped))
     }
 
     /// Fetch the file `info` describes, check it, and save it into `dir`

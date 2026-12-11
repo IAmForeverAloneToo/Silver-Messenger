@@ -21,6 +21,7 @@ pub mod invite;
 pub mod keystore;
 pub mod linking;
 mod outbox;
+pub mod preview;
 pub mod proxy;
 pub mod receipts;
 mod rollback;

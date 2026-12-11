@@ -42,7 +42,22 @@ const NARROW_WIDTH: u16 = 70;
 #[derive(Default)]
 pub struct RowCache {
     pane: Option<Pane>,
-    lines: HashMap<String, (u64, Vec<Line<'static>>)>,
+    lines: HashMap<String, (u64, Vec<Line<'static>>, Option<Slot>)>,
+    /// Where the pictures drawn by escape sequence sit among the rows of
+    /// the pane last laid out: the row index and the slot.
+    slots: Vec<(usize, Slot)>,
+}
+
+/// Rows a line leaves empty for a picture drawn by escape sequence:
+/// where among its rows they start, the columns before the picture, and
+/// its size in cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Slot {
+    offset: usize,
+    indent: u16,
+    cols: u16,
+    rows: u16,
+    id: u32,
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -71,6 +86,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     app.view.input = input;
     app.view.status = status;
     if app.help_open {
+        // Nothing drawn by escape sequence over the help.
+        app.view.placements.clear();
         draw_help(frame, app, main);
     }
 }
@@ -309,6 +326,7 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
         cache.lines.clear();
         cache.pane = Some(pane);
     }
+    cache.slots.clear();
     let (title, rows) = match pane {
         Pane::Group(group) => (
             app.group_title(&group),
@@ -360,6 +378,7 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
             None => (" System ".to_owned(), system_rows(app, width)),
         },
     };
+    let slots = std::mem::take(&mut cache.slots);
     app.row_cache = cache;
 
     let total = rows.len();
@@ -424,6 +443,19 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
             &mut state,
         );
     }
+    // A picture is put on screen only when every row of it is in view;
+    // a part-hidden one shows its rows empty until scrolled to.
+    let placements = slots
+        .into_iter()
+        .filter(|(row, slot)| *row >= start && row + slot.rows as usize <= end)
+        .map(|(row, slot)| crate::preview::Placement {
+            id: slot.id,
+            x: inner.x + slot.indent,
+            y: inner.y + (row - start) as u16,
+            cols: slot.cols,
+            rows: slot.rows,
+        })
+        .collect();
     app.view = View {
         pane,
         messages: inner,
@@ -433,6 +465,7 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
         sidebar_rows: std::mem::take(&mut app.view.sidebar_rows),
         input: app.view.input,
         status: app.view.status,
+        placements,
     };
     highlight_selection(frame, app, inner, start, end);
 }
@@ -581,6 +614,7 @@ fn request_rows(app: &App, from: UserId, width: usize, cache: &mut RowCache) -> 
         &|_| name.clone(),
         &|text: &str| text.to_owned(),
         None,
+        false,
         width,
         cache,
     )
@@ -658,6 +692,7 @@ fn thread_rows(app: &App, peer: &UserId, width: usize, cache: &mut RowCache) -> 
         &|_| peer_name.clone(),
         &|text: &str| text.to_owned(),
         marker,
+        true,
         width,
         cache,
     )
@@ -687,6 +722,7 @@ fn group_rows(
         &|user: &UserId| app.member_name(user),
         &|text: &str| app.decode_mentions(group, text),
         marker,
+        true,
         width,
         cache,
     )
@@ -708,6 +744,7 @@ fn lines_rows(
     who: &dyn Fn(&UserId) -> String,
     shown: &dyn Fn(&str) -> String,
     marker: Option<&str>,
+    previews: bool,
     width: usize,
     cache: &mut RowCache,
 ) -> Vec<Row> {
@@ -730,9 +767,17 @@ fn lines_rows(
         width.hash(&mut h);
         app.glyphs.ascii.hash(&mut h);
         format!("{:?}", app.theme).hash(&mut h);
+        if previews {
+            app.preview_mode.hash(&mut h);
+            if app.preview_mode.is_graphics() {
+                crate::preview::cell_pixels().hash(&mut h);
+            }
+        }
         h.finish()
     };
-    let mut kept: HashMap<String, (u64, Vec<Line<'static>>)> = HashMap::with_capacity(lines.len());
+    let previews = previews && app.preview_mode != crate::preview::Mode::Off;
+    let mut kept: HashMap<String, (u64, Vec<Line<'static>>, Option<Slot>)> =
+        HashMap::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
         // A separator whenever the calendar day changes.
         let day = local(line.timestamp_ms, &zone).map(|t| t.date());
@@ -749,14 +794,21 @@ fn lines_rows(
         if marker == Some(line.id.as_str()) {
             rows.push((separator(" new messages ", width, app.theme.accent), None));
         }
-        let parts = LineParts::of(line, &by_id, name_of, who, shown);
+        let mut parts = LineParts::of(line, &by_id, name_of, who, shown);
+        // A saved file's preview: only files received and still there.
+        if previews && !line.deleted && line.direction == Direction::Received {
+            parts.preview = line.file.as_deref().and_then(|p| app.previews.lookup(p));
+        }
         let print = line_print(frame_print, line, &parts);
-        let laid = match cache.lines.remove(&line.id) {
-            Some((was, laid)) if was == print => laid,
+        let (laid, slot) = match cache.lines.remove(&line.id) {
+            Some((was, laid, slot)) if was == print => (laid, slot),
             _ => line_rows(app, line, parts, width),
         };
+        if let Some(slot) = slot {
+            cache.slots.push((rows.len() + slot.offset, slot));
+        }
         rows.extend(laid.iter().cloned().map(|l| (l, Some(i))));
-        kept.insert(line.id.clone(), (print, laid));
+        kept.insert(line.id.clone(), (print, laid, slot));
     }
     cache.lines = kept;
     rows
@@ -769,6 +821,8 @@ struct LineParts {
     quote: Option<String>,
     text: String,
     reactions: Vec<(String, String)>,
+    /// What the saved file behind the line is, once looked at.
+    preview: Option<std::sync::Arc<crate::preview::Prepared>>,
 }
 
 impl LineParts {
@@ -789,6 +843,7 @@ impl LineParts {
                 quote: None,
                 text: String::new(),
                 reactions: Vec::new(),
+                preview: None,
             };
         }
         // The message answered, quoted from this side's own copy of it.
@@ -829,6 +884,7 @@ impl LineParts {
             quote,
             text,
             reactions,
+            preview: None,
         }
     }
 }
@@ -851,11 +907,18 @@ fn line_print(frame_print: u64, line: &ChatLine, parts: &LineParts) -> u64 {
     parts.quote.hash(&mut h);
     parts.text.hash(&mut h);
     parts.reactions.hash(&mut h);
+    parts.preview.as_ref().map(|p| p.id).hash(&mut h);
     h.finish()
 }
 
-/// The rows of one line of a conversation, without the rules above it.
-fn line_rows(app: &App, line: &ChatLine, parts: LineParts, width: usize) -> Vec<Line<'static>> {
+/// The rows of one line of a conversation, without the rules above it,
+/// and the rows it leaves for a picture drawn by escape sequence.
+fn line_rows(
+    app: &App,
+    line: &ChatLine,
+    parts: LineParts,
+    width: usize,
+) -> (Vec<Line<'static>>, Option<Slot>) {
     let g = app.glyphs;
     let mut rows: Vec<Line<'static>> = Vec::new();
     let LineParts {
@@ -863,6 +926,7 @@ fn line_rows(app: &App, line: &ChatLine, parts: LineParts, width: usize) -> Vec<
         quote,
         text,
         reactions,
+        preview,
     } = parts;
     let name_style = match line.direction {
         Direction::Sent => app.theme.you,
@@ -873,12 +937,13 @@ fn line_rows(app: &App, line: &ChatLine, parts: LineParts, width: usize) -> Vec<
     // Deleted for everyone by its author: a placeholder, dim.
     if line.deleted {
         let text = format!("· {name} deleted a message");
-        return wrap_message(
+        let rows = wrap_message(
             vec![Span::styled(stamp, app.theme.dim)],
             &text,
             app.theme.dim,
             width,
         );
+        return (rows, None);
     }
     if let Some(quote) = quote {
         let room = width.saturating_sub(indent.width()).max(1);
@@ -935,6 +1000,9 @@ fn line_rows(app: &App, line: &ChatLine, parts: LineParts, width: usize) -> Vec<
         Style::default()
     };
     rows.extend(wrap_message(prefix, &text, style, width));
+    let slot = preview
+        .as_deref()
+        .and_then(|p| preview_rows(app, p, &indent, width, &mut rows));
     // The reactions, by reaction, with the names of those who gave it.
     if !reactions.is_empty() {
         let mut given: Vec<(&str, Vec<&str>)> = Vec::new();
@@ -955,7 +1023,66 @@ fn line_rows(app: &App, line: &ChatLine, parts: LineParts, width: usize) -> Vec<
             Span::styled(truncate(&text, room), app.theme.dim),
         ]));
     }
-    rows
+    (rows, slot)
+}
+
+/// The rows under a saved file: what it is, a warning where its name
+/// misleads, the first lines of a text file, and its picture. Half
+/// blocks are rows of their own; a picture drawn by escape sequence gets
+/// empty rows, and the slot that says where they are.
+fn preview_rows(
+    app: &App,
+    preview: &crate::preview::Prepared,
+    indent: &str,
+    width: usize,
+    rows: &mut Vec<Line<'static>>,
+) -> Option<Slot> {
+    use crate::preview::{Mode, block_rows, cell_pixels, cells_for};
+    let room = width.saturating_sub(indent.width()).max(1);
+    let row = |text: String, style: Style| {
+        Line::from(vec![
+            Span::raw(indent.to_owned()),
+            Span::styled(truncate(&text, room), style),
+        ])
+    };
+    if let Some(details) = &preview.details {
+        rows.push(row(details.summary(), app.theme.dim));
+        if let Some(warning) = &details.warning {
+            rows.push(row(format!("! {warning}"), app.theme.warn));
+        }
+        let bar = if app.glyphs.ascii { "|" } else { "│" };
+        for text in &details.snippet {
+            rows.push(row(format!("{bar} {text}"), app.theme.dim));
+        }
+    }
+    if let Some(note) = &preview.note {
+        rows.push(row(note.clone(), app.theme.dim));
+    }
+    let picture = preview.picture.as_ref()?;
+    let max_cols = (room as u16).min(crate::preview::MAX_COLS);
+    match app.preview_mode {
+        Mode::Blocks { truecolor } => {
+            let (cols, height) = cells_for(picture, (1, 2), max_cols);
+            rows.extend(block_rows(picture, cols, height, truecolor, indent));
+            None
+        }
+        Mode::Kitty | Mode::Sixel => {
+            let (cols, height) = cells_for(picture, cell_pixels(), max_cols);
+            let slot = Slot {
+                offset: rows.len(),
+                indent: indent.width() as u16,
+                cols,
+                rows: height,
+                id: preview.id,
+            };
+            rows.push(row("(picture)".to_owned(), app.theme.dim));
+            for _ in 1..height {
+                rows.push(Line::from(""));
+            }
+            Some(slot)
+        }
+        Mode::Text | Mode::Off => None,
+    }
 }
 
 /// The text of `text` between display columns `from` and `to` (inclusive),
@@ -1381,6 +1508,86 @@ mod tests {
             got.push('\n');
         }
         got
+    }
+
+    /// A saved file shows what it is under its line: the kind and size,
+    /// a warning where the name misleads, and a picture in half blocks;
+    /// in text mode no picture, and with a graphics protocol empty rows
+    /// and a placement for them.
+    #[tokio::test]
+    async fn a_saved_file_shows_its_preview() {
+        use crate::app::ChatLine;
+        use crate::preview::Mode;
+        use silver_client::Contact;
+        use silver_client::preview::{Details, Kind, Picture};
+        use silver_protocol::Identity;
+
+        let (mut app, dir) = test_app();
+        let peer = Identity::generate().user_id();
+        app.contacts.push(Contact::new(peer));
+        let saved = dir.path().join("downloads").join("cat.png");
+        app.threads.insert(
+            peer,
+            vec![ChatLine {
+                delivered: true,
+                file: Some(saved.clone()),
+                ..ChatLine::new(
+                    "1",
+                    Direction::Received,
+                    1_735_732_800_000,
+                    "[file] cat.png",
+                )
+            }],
+        );
+        app.selected = 1;
+        app.preview_mode = Mode::Blocks { truecolor: true };
+        // The first frame asks for the preview; it is made in between.
+        let before = screen(&mut app, 80, 24);
+        assert!(!before.contains("PNG picture"));
+        assert_eq!(app.previews.take_wanted(), vec![saved.clone()]);
+        let picture = Picture {
+            width: 8,
+            height: 8,
+            rgba: [200u8, 10, 10, 255].repeat(64),
+        };
+        app.previews.ready(
+            saved.clone(),
+            Some(Details {
+                kind: Kind::Png,
+                size: Some((640, 640)),
+                snippet: Vec::new(),
+                warning: Some("named .png, but it is a Linux program: do not run it".into()),
+            }),
+            Some(picture),
+            None,
+        );
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("PNG picture, 640 × 640"), "{shown}");
+        assert!(shown.contains("! named .png, but it is a Linux program"));
+        assert_eq!(shown.matches("▀▀▀▀▀▀▀▀").count(), 4, "{shown}");
+
+        app.preview_mode = Mode::Text;
+        let text = screen(&mut app, 80, 24);
+        assert!(text.contains("PNG picture, 640 × 640"));
+        assert!(!text.contains('▀'));
+
+        app.preview_mode = Mode::Kitty;
+        let kitty = screen(&mut app, 80, 24);
+        assert!(kitty.contains("(picture)"));
+        assert_eq!(app.view.placements.len(), 1);
+        let placed = app.view.placements[0];
+        assert!(placed.cols >= 1 && placed.rows >= 1);
+        // Under the help, nothing is placed.
+        app.help_open = true;
+        screen(&mut app, 80, 24);
+        assert!(app.view.placements.is_empty());
+        app.help_open = false;
+
+        // Off: nothing at all, and nothing asked for.
+        app.preview_mode = Mode::Off;
+        let off = screen(&mut app, 80, 24);
+        assert!(!off.contains("PNG picture"));
+        assert!(app.view.placements.is_empty());
     }
 
     /// Rows kept from the last frame are the rows laying the line out
