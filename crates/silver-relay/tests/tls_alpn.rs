@@ -3,6 +3,10 @@
 //! certificate for the name it asks for and nothing for any other name,
 //! and the certificate can be swapped while connections keep coming.
 
+// The ring provider, deprecated in rustls for its lack of post-quantum key
+// exchange; the code under test uses it too (src/tls.rs says why).
+#![allow(deprecated)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

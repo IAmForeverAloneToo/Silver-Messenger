@@ -8,6 +8,10 @@
 //! without it the test says so and passes, so a developer without Go
 //! loses nothing but this check.
 
+// The ring provider, deprecated in rustls for its lack of post-quantum key
+// exchange; the code under test uses it too (src/tls.rs says why).
+#![allow(deprecated)]
+
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

@@ -5,6 +5,10 @@
 //! checks are the real ones: nothing here reaches inside the client to
 //! decide the answer.
 
+// The ring provider, deprecated in rustls for its lack of post-quantum key
+// exchange; the code under test uses it too (src/tls.rs says why).
+#![allow(deprecated)]
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;

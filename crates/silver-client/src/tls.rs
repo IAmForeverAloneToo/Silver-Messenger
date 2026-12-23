@@ -307,6 +307,12 @@ fn chain_verifier(options: &ConnectOptions) -> anyhow::Result<Arc<WebPkiServerVe
         .context("building the certificate verifier")
 }
 
+/// The *ring* provider, named rather than left to a process default.
+///
+/// rustls marks it deprecated from 0.23.48 because it has no post-quantum
+/// key exchange. It is still maintained, and messages do not rest on TLS
+/// for theirs: they are encrypted end to end before they get here.
+#[allow(deprecated)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

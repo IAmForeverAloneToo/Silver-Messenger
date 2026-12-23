@@ -137,14 +137,23 @@ impl ResolvesServerCert for CertStore {
     }
 }
 
+/// The *ring* provider, which signs with the relay's key as well.
+///
+/// rustls marks it deprecated from 0.23.48 because it has no post-quantum
+/// key exchange. It is still maintained, and messages do not rest on TLS
+/// for theirs: they are encrypted end to end before they get here.
+#[allow(deprecated)]
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// A rustls server configuration that asks `store` for its certificate.
 pub fn server_config(store: Arc<CertStore>) -> anyhow::Result<Arc<ServerConfig>> {
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .context("TLS protocol versions")?
-            .with_no_client_auth()
-            .with_cert_resolver(store);
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .context("TLS protocol versions")?
+        .with_no_client_auth()
+        .with_cert_resolver(store);
     // A validator offers only acme-tls/1; an HTTP client that offers ALPN
     // gets HTTP/1.1, which is what the router speaks; a client that offers
     // nothing negotiates nothing, which is fine too.

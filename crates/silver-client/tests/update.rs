@@ -1,5 +1,9 @@
 //! `--check-release` asks a releases page over TLS and reads the answer.
 
+// The ring provider, deprecated in rustls for its lack of post-quantum key
+// exchange; the code under test uses it too (src/tls.rs says why).
+#![allow(deprecated)]
+
 use std::io::Write;
 use std::net::SocketAddr;
 
