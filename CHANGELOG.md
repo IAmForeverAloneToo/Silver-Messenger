@@ -14,6 +14,7 @@ The releases, newest first; each version links to its entry.
 
 | Version | Date | What it was |
 | --- | --- | --- |
+| [1.3.0](#130---2026-12-24) | 2026-12-24 | Post-quantum key exchange in TLS, and the documents reorganised around a short README |
 | [1.2.0](#120---2026-12-11) | 2026-12-11 | Pictures in the chat, adding someone by a short code, backups that run on their own, and Tor built into the client |
 | [1.1.0](#110---2026-12-10) | 2026-12-10 | Group mailboxes: a group message filed once, and the relay no longer holding who is in each group |
 | [1.0.0](#100---2026-12-10) | 2026-12-10 | The first stable release: protocol v4 frozen, a support policy, and private mailbox addresses |
@@ -51,7 +52,7 @@ The releases, newest first; each version links to its entry.
 | [0.2.0](#020---2026-09-04) | 2026-09-04 | Phase 2: the trust model completed |
 | [0.1.0](#010---2026-09-04) | 2026-09-04 | First tagged release |
 
-## Unreleased
+## 1.3.0 - 2026-12-24
 
 TLS between the client and the relay gets a post-quantum key exchange
 (roadmap item 69). And the documents, reorganised: the README is a short

@@ -117,6 +117,7 @@ clients.
 
 | Version | What the relay's upgrade changes |
 | --- | --- |
+| [1.3.0](#130) | Post-quantum key exchange in the built-in TLS; the schema stays at 3, the backup format at 4 |
 | [1.2.0](#120) | Pairing by short code (in memory only), limits for shared addresses; the schema stays at 3, the backup format at 4 |
 | [1.1.0](#110) | Group mailboxes: tables of their own, the backup format moves to 4; the schema stays at 3 |
 | [1.0.0](#100) | Private mailbox addresses: a table of their own, the backup format moves to 3; the schema stays at 3 |
@@ -137,6 +138,29 @@ clients.
 | [0.9.0](#090) | The schema moves to 3 and the backup format to 2; rolling back to 0.8.0 needs a restore |
 | [0.8.0](#080) | The schema moves to 2, the key transparency log; rolling back to 0.7.0 needs a restore |
 | [0.7.0](#070) | TLS in the relay, the admin socket, the schema version (1), metrics and JSON logs, arm64 and a container image |
+
+### 1.3.0
+
+* **Relay: recommended.** The relay's built-in TLS prefers a
+  post-quantum key exchange, X25519MLKEM768, and falls back to X25519
+  for a client that does not offer it. There is no setting for it, and
+  nothing changes on disk: the schema stays at 3, the backup format at
+  4, and the certificate, its key and the pins clients hold are the
+  same.
+* **Relays behind a TLS front.** The front makes the key exchange, so it
+  has to offer the post-quantum one itself: Caddy 2.10 or later does,
+  and nginx built on OpenSSL 3.5 or later ([OPERATING.md](OPERATING.md)).
+  An older front keeps working with the classical one.
+* **Clients.** Clients and relays of any version still connect to each
+  other. The first TLS message of a client from this version is about
+  1,500 bytes instead of 300, which a faulty firewall or proxy on the
+  way may drop: a client that connected on 1.2.0 and cannot on 1.3.0,
+  from the same network, points there. `silver update --rollback` goes
+  back.
+* **Building from source** takes longer, for the larger cryptographic
+  library, and still needs only a C compiler besides Rust.
+* **Rolling back** to 1.2.0 needs no restore. TLS goes back to the
+  classical key exchange.
 
 ### 1.2.0
 

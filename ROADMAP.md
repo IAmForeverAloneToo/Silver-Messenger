@@ -12,7 +12,7 @@ Numbers never move: the code, the tests and the audit reports cite them.
 
 ## Where it stands
 
-69 items in 11 phases, 64 shipped. What is open, and what each waits on:
+69 items in 11 phases, 65 shipped. What is open, and what each waits on:
 
 | # | Item | Waits on |
 | --- | --- | --- |
@@ -22,7 +22,6 @@ Numbers never move: the code, the tests and the audit reports cite them.
 | 49 | [Usernames scoped to a relay](#49-usernames-scoped-to-a-relay) | a need that has not appeared; parked |
 | 64 | [The identity key somewhere the memory is not](#64-the-identity-key-somewhere-the-memory-is-not) | a decision; not a condition of 1.0 |
 | 67 | [Unlocking with a security key](#67-unlocking-with-a-security-key) | a real key tried by hand on Windows 11 and through the Windows 10 helper, then a release; not a condition of 1.0 |
-| 69 | [Post-quantum TLS](#69-post-quantum-tls) | the release that carries it |
 
 Phases: [1](#phase-1-make-what-exists-reliable) make what exists
 reliable · [2](#phase-2-complete-the-trust-model) complete the trust
@@ -814,7 +813,7 @@ with the questions that come in.
 | 66 | [The two files outside the generation record](#66-the-two-files-outside-the-generation-record) | S | Shipped in 0.19.0 |
 | 67 | [Unlocking with a security key](#67-unlocking-with-a-security-key) | L | Open: the code is in, a real key by hand next |
 | 68 | [Safer contact onboarding](#68-safer-contact-onboarding) | L | Shipped in 1.2.0 |
-| 69 | [Post-quantum TLS](#69-post-quantum-tls) | S | Open: the code is in, the release next |
+| 69 | [Post-quantum TLS](#69-post-quantum-tls) | S | Shipped in 1.3.0 |
 
 ### 55. Independent review
 
@@ -1200,6 +1199,8 @@ argument and the choices are in
 
 ### 69. Post-quantum TLS
 
+Shipped in 1.3.0 (S).
+
 Messages have been closed to a future quantum computer since item 34; the
 TLS around them was not, so a recording of the network would one day show
 what TLS alone hides: who each envelope is for and, through the X25519
@@ -1213,7 +1214,7 @@ the authorities issue others. Protocol v4 is unchanged.
   built-in Tor; ring refused by `deny.toml`; tests for the key exchange
   against current and classical-only peers.
 - [x] 69.2 The threat model, the assessment, the operator's guide.
-- [ ] 69.3 The release, with its upgrade note.
+- [x] 69.3 The release, with its upgrade note.
 
 ## Standing rules
 
