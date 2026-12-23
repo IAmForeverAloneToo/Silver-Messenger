@@ -3,16 +3,13 @@
 //! certificate for the name it asks for and nothing for any other name,
 //! and the certificate can be swapped while connections keep coming.
 
-// The ring provider, deprecated in rustls for its lack of post-quantum key
-// exchange; the code under test uses it too (src/tls.rs says why).
-#![allow(deprecated)]
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::{ClientConfig, DigitallySignedStruct, NamedGroup, SignatureScheme};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use silver_relay::RelayState;
 use silver_relay::tls::{self, CertStore};
@@ -56,7 +53,7 @@ impl ServerCertVerifier for Anything {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -88,6 +85,16 @@ async fn start(store: Arc<CertStore>) -> SocketAddr {
     addr
 }
 
+/// A client on `provider` that accepts any certificate.
+fn client_config(provider: CryptoProvider) -> ClientConfig {
+    ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Anything))
+        .with_no_client_auth()
+}
+
 /// Handshake with `addr` as `server_name`, offering `alpn`; the leaf
 /// certificate presented, or the handshake error.
 async fn presented(
@@ -95,13 +102,7 @@ async fn presented(
     server_name: &str,
     alpn: &[&[u8]],
 ) -> Result<CertificateDer<'static>, String> {
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Anything))
-            .with_no_client_auth();
+    let mut config = client_config(aws_lc_rs::default_provider());
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     let connector = TlsConnector::from(Arc::new(config));
     let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
@@ -184,13 +185,7 @@ async fn the_certificate_can_be_replaced_under_a_running_listener() {
     );
 
     // The HTTP side is the same router the plain listener serves.
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Anything))
-            .with_no_client_auth();
+    let mut config = client_config(aws_lc_rs::default_provider());
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = TlsConnector::from(Arc::new(config));
     let tcp = TcpStream::connect(addr).await.unwrap();
@@ -212,4 +207,29 @@ async fn the_certificate_can_be_replaced_under_a_running_listener() {
         "{text}"
     );
     assert!(text.ends_with("ok"), "{text}");
+}
+
+/// A current client gets the post-quantum key exchange; one that knows only
+/// the classical groups, as every client up to 1.2.0 does, still connects.
+#[tokio::test]
+async fn the_key_exchange_is_post_quantum_for_a_client_that_offers_it() {
+    let store = CertStore::new();
+    store.set_current(self_signed("relay.example"));
+    let addr = start(store).await;
+
+    let mut classical = aws_lc_rs::default_provider();
+    classical.kx_groups = vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1];
+    for (provider, expected) in [
+        (aws_lc_rs::default_provider(), NamedGroup::X25519MLKEM768),
+        (classical, NamedGroup::X25519),
+    ] {
+        let connector = TlsConnector::from(Arc::new(client_config(provider)));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(ServerName::try_from("relay.example").unwrap(), tcp)
+            .await
+            .unwrap();
+        let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap();
+        assert_eq!(group.name(), expected);
+    }
 }

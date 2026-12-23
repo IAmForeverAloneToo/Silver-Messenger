@@ -190,7 +190,7 @@ V6 and the threat model.
 | Control | Verdict | Evidence |
 | --- | --- | --- |
 | 9.1.1 TLS for all client connectivity | Partly | `wss://` is the documented default and, once used for a host, cannot be downgraded; plain `ws://` remains possible when the user configures it (local relays, tests). |
-| 9.1.2 Strong cipher suites | Met | rustls defaults (AEAD suites only). |
+| 9.1.2 Strong cipher suites | Met | rustls defaults (AEAD suites only), on aws-lc-rs; the hybrid post-quantum key exchange X25519MLKEM768 is preferred, with a classical one for a peer that does not know it. |
 | 9.1.3 Latest TLS versions | Met | TLS 1.3 and 1.2 only. |
 | 9.2.1 Server certificate validated | Met | rustls, system store plus Mozilla roots, `--ca-cert` for private roots, `--pin` for key pins. |
 | 9.2.2 Encrypted connections between components | Met | No second component in the documented deployment: the relay terminates TLS itself (item 36). With a TLS front, the loopback hop on one host is plain HTTP, documented. |

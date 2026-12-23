@@ -1,9 +1,5 @@
 //! The client speaks wss:// to a TLS-terminated relay and verifies its certificate.
 
-// The ring provider, deprecated in rustls for its lack of post-quantum key
-// exchange; the code under test uses it too (src/tls.rs says why).
-#![allow(deprecated)]
-
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,7 +16,7 @@ use tokio::sync::mpsc;
 /// `localhost`. Returns the port, a PEM file holding the certificate, and
 /// the pin of its key.
 async fn start_tls_relay() -> (u16, tempfile::NamedTempFile, Pin) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let cert_pem = certified.cert.pem();
     let key_pem = certified.signing_key.serialize_pem();
@@ -178,7 +174,7 @@ async fn a_pinned_relay_must_present_the_pinned_key() {
 /// the connection it is meant to refuse.
 #[tokio::test]
 async fn a_pin_is_not_matched_against_the_rest_of_the_chain() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // What the relay's real certificate would be: public, and pinned.
     let real = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let pinned = Pin::of(real.cert.der()).unwrap();
@@ -281,7 +277,7 @@ fn write_certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::P
 
 #[tokio::test]
 async fn the_relay_serves_tls_from_files_and_picks_up_a_renewal() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let (cert, key, first_pin) = write_certificate(dir.path());
 
@@ -339,4 +335,56 @@ async fn the_relay_serves_tls_from_files_and_picks_up_a_renewal() {
         .unwrap();
     assert!(stale.trusted.is_err());
     assert_eq!(stale.pins, vec![second_pin]);
+}
+
+/// The client offers the post-quantum key exchange, and settles for a
+/// classical one with a relay that knows no other (any up to 1.2.0 on its
+/// built-in TLS).
+#[tokio::test]
+async fn the_client_offers_post_quantum_and_accepts_a_classical_relay() {
+    use rustls::NamedGroup;
+    use rustls::crypto::aws_lc_rs;
+
+    let mut classical = aws_lc_rs::default_provider();
+    classical.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+    for (provider, expected) in [
+        (aws_lc_rs::default_provider(), NamedGroup::X25519MLKEM768),
+        (classical, NamedGroup::X25519),
+    ] {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let mut ca = tempfile::NamedTempFile::new().unwrap();
+        ca.write_all(certified.cert.pem().as_bytes()).unwrap();
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let options = ConnectOptions {
+            extra_ca_certs: vec![ca.path().to_path_buf()],
+            ..Default::default()
+        };
+        // Only the handshake is looked at; nothing answers past it.
+        let _client = Client::spawn(
+            format!("wss://localhost:{port}/ws"),
+            Arc::new(Identity::generate()),
+            options,
+        )
+        .unwrap();
+        let handshake = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor.accept(tcp).await.unwrap()
+        };
+        let tls = tokio::time::timeout(Duration::from_secs(20), handshake)
+            .await
+            .expect("the client connects");
+        let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap();
+        assert_eq!(group.name(), expected);
+    }
 }

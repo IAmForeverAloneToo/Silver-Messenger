@@ -333,7 +333,10 @@ Cannot:
 - Over plain `ws://`, sees what the relay operator sees: recipient ids,
   sizes, timing, and which client connection sent what.
 - Over `wss://` on port 443, sees only that a client talks to the relay
-  host, plus traffic volume and timing. TLS certificates are validated
+  host, plus traffic volume and timing. When both ends know it, the TLS key
+  exchange is post-quantum (X25519MLKEM768), so a recording kept for a
+  [future quantum computer](#future-quantum-adversary-with-a-recording)
+  shows no more than that either. TLS certificates are validated
   against the operating system's trust store and Mozilla's roots; a
   corporate proxy that inspects TLS with an installed root sees what the
   relay sees, unless the client carries a pin for the relay's key
@@ -1019,6 +1022,17 @@ commands above need.
   content of v1 messages) and the classical session handshakes, and so
   every session started before 0.6.0 or against a peer or relay without
   ML-KEM support.
+- To get at an envelope, a recording made on the network has to open the
+  TLS around it first. Between a client and a relay (or the TLS front
+  before one) that both offer X25519MLKEM768, it does not: the
+  recipient and the sealed layer stay closed with the rest. It does open
+  when either end is older or offers only TLS 1.2, or was recorded over
+  plain `ws://`; and TLS hides nothing from the relay itself, or from
+  whoever copies its database.
+- TLS certificates, and so key pins, still rest on classical signatures.
+  An adversary who has the quantum computer while the connection is made
+  could pose as the relay; one who only has the recording gains nothing
+  from that.
 - Sessions started with the post-quantum handshake stay closed: their key
   also depends on an ML-KEM-768 secret the recording does not contain.
 - In a v2 session the ratchet steps after the handshake are X25519 only,

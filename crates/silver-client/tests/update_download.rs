@@ -5,10 +5,6 @@
 //! checks are the real ones: nothing here reaches inside the client to
 //! decide the answer.
 
-// The ring provider, deprecated in rustls for its lack of post-quantum key
-// exchange; the code under test uses it too (src/tls.rs says why).
-#![allow(deprecated)]
-
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -80,7 +76,7 @@ fn good_page(version: &str) -> Page {
 }
 
 async fn serve(page: Page) -> (u16, tempfile::NamedTempFile, Arc<Page>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let cert_pem = certified.cert.pem();
     let key_pem = certified.signing_key.serialize_pem();
@@ -499,17 +495,21 @@ async fn the_asset_list_survives_a_page_that_lists_nothing() {
 async fn a_close_without_close_notify_is_the_end_of_the_answer() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let cert_pem = certified.cert.pem();
     let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
         certified.signing_key.serialize_der(),
     ));
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
+    let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

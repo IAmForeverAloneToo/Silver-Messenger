@@ -307,20 +307,26 @@ fn chain_verifier(options: &ConnectOptions) -> anyhow::Result<Arc<WebPkiServerVe
         .context("building the certificate verifier")
 }
 
-/// The *ring* provider, named rather than left to a process default.
+/// The aws-lc-rs provider, named rather than left to a process default.
 ///
-/// rustls marks it deprecated from 0.23.48 because it has no post-quantum
-/// key exchange. It is still maintained, and messages do not rest on TLS
-/// for theirs: they are encrypted end to end before they get here.
-#[allow(deprecated)]
+/// It offers X25519MLKEM768 first: X25519 and ML-KEM-768 together, so a
+/// recording of the connection stays closed to a future quantum computer
+/// and a flaw in ML-KEM costs nothing X25519 gives. A relay, or a TLS front
+/// before one, that does not know it gets a classical exchange. Messages do
+/// not rest on this, being encrypted end to end before they get here; who
+/// they are for does.
+///
+/// The only provider in the build (deny.toml bans ring): with two of
+/// rustls's own enabled, Arti finds no default and the built-in Tor cannot
+/// start.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn client_config(verifier: Arc<dyn ServerCertVerifier>) -> rustls::ClientConfig {
     rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
-        .expect("the ring provider supports the default protocol versions")
+        .expect("the provider supports the default protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth()

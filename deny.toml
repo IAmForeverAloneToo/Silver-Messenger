@@ -107,6 +107,11 @@ exceptions = [
 # and winnow.
 multiple-versions = "deny"
 wildcards = "allow"
+# TLS runs on aws-lc-rs, for its post-quantum key exchange. ring would come
+# back through a default feature (rcgen's, say), and a second provider
+# enabled in rustls leaves Arti with no default to pick, so the built-in
+# Tor would fail at run time rather than here.
+deny = [{ name = "ring" }]
 skip = [
 { name = "aead" },
 { name = "aes" },
@@ -167,6 +172,7 @@ skip = [
 { name = "toml_edit" },
 { name = "tungstenite" },
 { name = "universal-hash" },
+{ name = "untrusted" },
 { name = "webpki-roots" },
 { name = "windows-sys" },
 { name = "winnow" },

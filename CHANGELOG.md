@@ -53,11 +53,35 @@ The releases, newest first; each version links to its entry.
 
 ## Unreleased
 
-The documents, reorganised: the README is a short front door with a
-screenshot, and what it held moved into documents of its own.
+TLS between the client and the relay gets a post-quantum key exchange
+(roadmap item 69). And the documents, reorganised: the README is a short
+front door with a screenshot, and what it held moved into documents of
+its own.
+
+**Upgrading.** Nothing changes on disk, in a backup or in protocol v4.
+Clients and relays of any version still connect to each other: the
+key exchange is post-quantum when both ends know it and classical when
+one does not. The client's first TLS message grows from about 300 bytes to
+about 1,500, which a faulty firewall or proxy on the way may drop; a
+client that connected before this version and cannot now is worth a
+report. Building from source takes longer, for the larger cryptographic
+library, and still needs only a C compiler besides Rust.
+
+### Security
+
+- TLS prefers X25519MLKEM768, X25519 and ML-KEM-768 together, in the
+  client, in the relay's built-in TLS and in the built-in Tor's own
+  connections. Messages were already closed to a future quantum computer;
+  now so is what TLS alone was hiding from somebody recording the network:
+  recipient ids and mailbox addresses, and the sealed layer that holds
+  the sender. Traffic volume and timing show as before. Behind a TLS
+  front, the front has to offer it too (`docs/OPERATING.md`).
 
 ### Changed
 
+- rustls runs on aws-lc-rs instead of ring, which has no post-quantum key
+  exchange and which rustls has deprecated. `deny.toml` refuses ring from
+  now on. Each program is about 2 MB larger.
 - The README introduces the project, shows the client, and links out.
   Installing, verifying and updating moved to `docs/INSTALL.md`; using
   the client to `docs/GUIDE.md`; the command table, the keys and the

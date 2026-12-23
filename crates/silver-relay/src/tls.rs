@@ -137,14 +137,14 @@ impl ResolvesServerCert for CertStore {
     }
 }
 
-/// The *ring* provider, which signs with the relay's key as well.
+/// The aws-lc-rs provider, which signs with the relay's key as well.
 ///
-/// rustls marks it deprecated from 0.23.48 because it has no post-quantum
-/// key exchange. It is still maintained, and messages do not rest on TLS
-/// for theirs: they are encrypted end to end before they get here.
-#[allow(deprecated)]
+/// It prefers X25519MLKEM768, so what a client asks for stays closed to
+/// somebody who records it for a future quantum computer; a client that
+/// does not offer it gets a classical exchange (silver-client's tls.rs says
+/// what rests on this and what does not).
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A rustls server configuration that asks `store` for its certificate.
@@ -183,7 +183,7 @@ fn certified_unchecked(
     if certs.is_empty() {
         bail!("no certificate");
     }
-    let signing = rustls::crypto::ring::sign::any_supported_type(&key)
+    let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .context("the private key is of a kind the relay cannot use")?;
     Ok(CertifiedKey::new(certs, signing))
 }

@@ -1,9 +1,5 @@
 //! `--check-release` asks a releases page over TLS and reads the answer.
 
-// The ring provider, deprecated in rustls for its lack of post-quantum key
-// exchange; the code under test uses it too (src/tls.rs says why).
-#![allow(deprecated)]
-
 use std::io::Write;
 use std::net::SocketAddr;
 
@@ -17,7 +13,7 @@ use silver_client::update::latest_release;
 /// A stand-in for the releases API behind TLS with a self-signed
 /// certificate for `localhost`; returns the port and the certificate.
 async fn start_releases_page(answer: &'static str) -> (u16, tempfile::NamedTempFile) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let cert_pem = certified.cert.pem();
     let key_pem = certified.signing_key.serialize_pem();

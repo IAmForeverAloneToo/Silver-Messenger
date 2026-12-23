@@ -161,6 +161,16 @@ three ways:
   and keeps a Caddy setup from before 0.7.0 unless `SILVER_TLS=builtin`
   tells it to switch, which stops Caddy and moves the relay to port 443.
 
+Clients ask for a post-quantum key exchange (X25519MLKEM768), and the
+relay's own TLS answers with it. Behind a TLS front it is the front that
+decides: Caddy does from 2.10, nginx when built with OpenSSL 3.5 or later
+(an `ssl_ecdh_curve` line of your own has to name it). An older front still works, with a classical exchange. To see which one a
+relay gives, with OpenSSL 3.5 or later:
+
+```sh
+openssl s_client -connect relay.example.org:443 </dev/null 2>/dev/null | grep 'group'
+```
+
 ### As an onion service
 
 A relay can be reachable as a Tor onion service instead of, or as well

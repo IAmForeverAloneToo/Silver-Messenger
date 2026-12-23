@@ -50,6 +50,12 @@ one.
   kept for a quantum computer stays closed. Session messages between
   current clients carry no signature, so nobody can prove to a third
   party who wrote one. `/session` says what a conversation has.
+* **The connection, post-quantum too.** TLS to the relay prefers a hybrid
+  of X25519 and ML-KEM-768 (X25519MLKEM768), so what encryption between
+  people leaves for the relay to see, such as which mailbox a message is
+  for, stays closed to somebody who records the network today for a
+  quantum computer later. With an older relay or TLS front the connection
+  falls back to a classical exchange.
 * **Keys you can check.** The relay keeps a hash-chained log of every
   key it serves; clients replay it, refuse a stale or unlogged key, and
   compare log heads inside their messages, so a relay telling two

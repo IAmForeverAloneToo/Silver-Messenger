@@ -8,10 +8,6 @@
 //! without it the test says so and passes, so a developer without Go
 //! loses nothing but this check.
 
-// The ring provider, deprecated in rustls for its lack of post-quantum key
-// exchange; the code under test uses it too (src/tls.rs says why).
-#![allow(deprecated)]
-
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -80,11 +76,12 @@ async fn https_get(
     roots: RootCertStore,
     path: &str,
 ) -> anyhow::Result<(String, Vec<CertificateDer<'static>>)> {
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
     let tcp = TcpStream::connect(addr).await?;
     let mut tls = connector
@@ -120,7 +117,7 @@ async fn a_certificate_is_obtained_from_pebble_and_served() {
         eprintln!("SILVER_PEBBLE is not set; skipping the ACME test");
         return;
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let (ca, cert, key) = pebble_tls(dir.path());
 
